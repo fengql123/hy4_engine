@@ -738,8 +738,14 @@ int serve(const Options &options) {
         auto residency=runtime.weightsSnapshot();
         rusage_info_v4 usage{};
         bool metered=proc_pid_rusage(getpid(),RUSAGE_INFO_V4,reinterpret_cast<rusage_info_t *>(&usage))==0;
+        // The HTTP server discards a status without its schema version. Ready as Splash's runtimeStatusJson: a healthy
+        // GPU, no critical host pressure and the Metal bytes within the budget.
+        const uint64_t allocated=gpu.memoryStats().allocatedBytes;
+        const bool ready=gpu.healthy() && governor.snapshot().pressure!=MemoryPressure::Critical && allocated<=limit;
         std::ostringstream out;
-        out<<std::boolalpha<<"{\"model\":\""<<m.name<<"\",\"allocated_bytes\":"<<gpu.memoryStats().allocatedBytes
+        out<<std::boolalpha<<"{\"schema_version\":"<<protocol::kStatusSchemaVersion<<",\"ready\":"<<ready
+           <<",\"maximum_context_tokens\":"<<info.maximumContextTokens
+           <<",\"model\":\""<<m.name<<"\",\"allocated_bytes\":"<<allocated
            <<",\"process_disk_read\":"<<(metered?std::to_string(usage.ri_diskio_bytesread):"null")
            <<",\"expert_bytes\":"<<store.state().currentBytes<<",\"disk_quota\":"<<quota
            <<",\"expert_demand\":"<<bytes.demand<<",\"expert_hit\":"<<bytes.hit
