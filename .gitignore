@@ -1,0 +1,4 @@
+build/
+.serve/
+.venv/
+__pycache__/

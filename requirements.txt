@@ -1,0 +1,14 @@
+numpy
+tokenizers>=0.22
+transformers>=5.15
+regex
+Jinja2
+attrs
+cryptography
+jsonschema
+referencing
+llguidance==1.8.0
+huggingface_hub
+# only for the optional remote prefix cache (tools/remote_tier)
+httpx
+zstandard

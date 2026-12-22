@@ -1,0 +1,210 @@
+# Derived from Splash (Apache-2.0): dev/tests/server/test_reasoning.py at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+"""Reasoning effort and thinking mode as a request sets them and the chat
+template renders them; the server's default effort is in
+test_default_reasoning.py."""
+
+import json
+import unittest
+from contextlib import nullcontext
+from unittest import mock
+
+from dev.tests.server.server_fixtures import (
+    FOREVER,
+    FakeConstraintFactory,
+    FakeRuntime,
+    FakeTokenizer,
+    HarnessTestCase,
+    Plan,
+    TemplateTokenizer,
+    chat_body,
+    make_frontend,
+    reasoning_template,
+    responses_body,
+    rich_weather_tool,
+)
+from server import backend as backend_api
+from server import frontend as request_frontend
+from server import server as api
+from server.chat_format import HY4
+
+
+class ReasoningTests(HarnessTestCase):
+    def test_hy4_reasoning_efforts(self):
+        tokenizer = FakeTokenizer()
+        backend = backend_api.NativeBackend(
+            FakeRuntime(), tokenizer, lambda _record: None
+        )
+        self.addCleanup(backend.close)
+        app = make_frontend(tokenizer, backend, "f4s", 128, 1, 2)
+        for effort in ("xhigh", "medium", "low"):
+            app.prepare(chat_body(reasoning_effort=effort), deadline=FOREVER)
+            template = tokenizer.templates[-1][1]
+            self.assertTrue(template["enable_thinking"])
+            self.assertEqual(template["reasoning_effort"], "high")
+        app.prepare(chat_body(reasoning_effort="none"), deadline=FOREVER)
+        template = tokenizer.templates[-1][1]
+        self.assertFalse(template["enable_thinking"])
+        self.assertEqual(template["reasoning_effort"], "no_think")
+
+    def test_native_thinking_default_controls_parser_and_grammar(self):
+        schema = {"type": "object", "properties": {"x": {"const": 3}}}
+        for default in (False, True):
+            for tools in (False, True):
+                with self.subTest(default=default, tools=tools):
+                    tokenizer = TemplateTokenizer(reasoning_template(default=default))
+                    factory = FakeConstraintFactory()
+                    batches = [[1], [26], [10]] if default else [[10]]
+                    harness = self.harness(
+                        FakeRuntime(Plan(batches), Plan(batches)),
+                        tokenizer=tokenizer,
+                        constraint_factory=factory,
+                    )
+                    body = chat_body(
+                        response_format={
+                            "type": "json_schema",
+                            "json_schema": {"schema": schema},
+                        }
+                    )
+                    if tools:
+                        body["tools"] = [rich_weather_tool()]
+                    for stream in (False, True):
+                        status, _, payload = harness.request(
+                            "POST", "/v1/chat/completions", {**body, "stream": stream}
+                        )
+                        self.assertEqual(status, 200, payload)
+                        self.assertEqual("think:" in factory.grammars[-1], default)
+                        if stream:
+                            self.assertEqual(b'"reasoning_content"' in payload, default)
+                            self.assertIn(b"[DONE]", payload)
+                        else:
+                            message = json.loads(payload)["choices"][0]["message"]
+                            self.assertEqual(message["content"], '{"x":3}')
+                            self.assertEqual("reasoning_content" in message, default)
+                    for _, kwargs in tokenizer.templates:
+                        self.assertNotIn("enable_thinking", kwargs)
+                        self.assertNotIn("reasoning_effort", kwargs)
+
+    def test_dictionary_template_uses_the_selected_generation_prefix(self):
+        tokenizer = TemplateTokenizer(
+            {
+                "default": reasoning_template(default=False),
+                "tool_use": reasoning_template(default=True),
+            }
+        )
+        factory = FakeConstraintFactory()
+        app = make_frontend(
+            tokenizer,
+            None,
+            "f4s",
+            128,
+            1,
+            2,
+            constraint_factory=factory,
+
+        )
+        for tools, expected in (([], False), ([rich_weather_tool()], True)):
+            body = chat_body(tools=tools, tool_choice="required" if tools else "auto")
+            body["messages"].insert(
+                0,
+                {
+                    "role": "system",
+                    "content": "A historical <think:opensource> must not open thinking.",
+                },
+            )
+            job = app.prepare(body, deadline=FOREVER)
+            self.assertEqual(job.thinking, expected)
+            self.assertEqual(
+                app.count_tokens(body, deadline=FOREVER), len(job.prompt_tokens)
+            )
+        self.assertIn("think:", factory.grammars[-1])
+
+    def test_responses_omitted_or_null_effort_preserves_native_thinking_off(self):
+        tokenizer = TemplateTokenizer(reasoning_template(default=False))
+        harness = self.harness(
+            FakeRuntime(Plan([[27]]), Plan([[27]]), Plan([[27]])), tokenizer=tokenizer
+        )
+        for extra in ({}, {"reasoning": None}, {"reasoning": {"effort": None}}):
+            with self.subTest(extra=extra):
+                status, _, payload = harness.request(
+                    "POST", "/v1/responses", responses_body(**extra)
+                )
+                self.assertEqual(status, 200, payload)
+                response = json.loads(payload)
+                self.assertEqual(response["status"], "completed")
+                self.assertEqual(
+                    [item["type"] for item in response["output"]], ["message"]
+                )
+                self.assertEqual(
+                    response["output"][0]["content"][0]["text"], "answer\n"
+                )
+                kwargs = tokenizer.templates[-1][1]
+                self.assertNotIn("enable_thinking", kwargs)
+                self.assertNotIn("reasoning_effort", kwargs)
+
+
+    def test_reasoning_template_errors_do_not_silently_drop_effort(self):
+        tokenizer = TemplateTokenizer(reasoning_template(efforts=("medium",)))
+        app = make_frontend(tokenizer, None, "f4s", 128, 1, 2)
+        tokenizer.templates.clear()
+        with self.assertRaises(api.APIError):
+            app.prepare(chat_body(reasoning_effort="high"), deadline=FOREVER)
+        self.assertEqual(
+            [kwargs["reasoning_effort"] for _, kwargs in tokenizer.templates],
+            ["high", "xhigh"],
+        )
+        with mock.patch.object(
+            tokenizer, "apply_chat_template", side_effect=ValueError("bad content")
+        ) as render:
+            with self.assertRaises(api.APIError) as caught:
+                app.prepare(chat_body(reasoning_effort="high"), deadline=FOREVER)
+            render.assert_called_once()
+            self.assertIsInstance(caught.exception.__cause__, ValueError)
+
+    def test_reasoning_effort_accepts_only_standard_protocol_values(self):
+        tokenizer = FakeTokenizer()
+        app = make_frontend(tokenizer, None, "f4s", 128, 1, 2)
+        tokenizer.templates.clear()
+        for effort in ("", "on", "off", "ultra", True, 1, [], {}):
+            with (
+                self.subTest(effort=effort),
+                self.assertRaisesRegex(api.APIError, "invalid reasoning_effort"),
+            ):
+                app.prepare(chat_body(reasoning_effort=effort), deadline=FOREVER)
+        self.assertEqual(tokenizer.templates, [])
+        job = app.prepare(chat_body(reasoning_effort=None), deadline=FOREVER)
+        self.assertTrue(job.thinking)
+        self.assertNotIn("enable_thinking", tokenizer.templates[-1][1])
+
+    def test_a_template_gives_the_thinking_mode_it_can(self):
+        # A template that always thinks, or never does, renders as it can,
+        # and the request reasons as its prompt does.
+        for prefix, effort, thinking in (
+            ("<think:opensource>\\n", "none", True),
+            ("<think:opensource>\\n\\n</think:opensource>\\n\\n", "low", False),
+        ):
+            tokenizer = TemplateTokenizer(
+                "{% if add_generation_prompt %}"
+                "{{ '<｜hy_start:opensource｜>assistant\\n" + prefix + "' }}{% endif %}"
+            )
+            app = make_frontend(tokenizer, None, "f4s", 128, 1, 2)
+            with self.subTest(effort=effort):
+                job = app.prepare(chat_body(reasoning_effort=effort), deadline=FOREVER)
+                self.assertEqual(job.thinking, thinking)
+
+
+    def test_reasoning_effort_is_preserved_until_the_template_renders(self):
+        harness = self.harness(FakeRuntime())
+        prompt = harness.app._prepare_prompt(
+            chat_body(reasoning_effort="minimal"),
+            None,
+            deadline=FOREVER,
+        )
+        self.assertEqual(prompt.reasoning_effort, "minimal")
+        job = harness.app.prepare(
+            chat_body(reasoning_effort="minimal"), deadline=FOREVER
+        )
+        self.assertTrue(job.thinking)
+
+
+if __name__ == "__main__":
+    unittest.main()
