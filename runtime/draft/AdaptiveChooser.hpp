@@ -1,14 +1,14 @@
 #pragma once
-// the adaptive decode pass chooser, the default for one request and several (HY4_PASS_CHOOSER unset or
-// "adaptive"; "split" is the fixed reference rule, kept only for A/B cells). No compiled device number enters it: the
-// price of a pass is a function of three terms, each fitted on the running device from the pass's own measurements,
-// and the acceptance chances are learned online from this device's and workload's verified drafts.
+// How many proposals a decode pass asks the drafter for and how many of them the target verifies, for one request and
+// several. No compiled device number enters it: the price of a pass is a function of three terms, each fitted on the
+// running device from the pass's own measurements, and the acceptance chances are learned online from this device's and
+// workload's verified drafts.
 //
 //   pass ms = model(R) + draft(D, P) + wait(N, D)
 //     model      = a + e N + b R       R = rows verified in all (N real rows + V verified proposals); e = what a
 //                                       request's own row costs beyond a row (its KV, its experts). One line per
-//                                       regime: context bucket of the longest request (StepCosts::Online::bucket's
-//                                       buckets) x row tile ceil(R / kTileRows) (the kernels switch at each multiple
+//                                       regime: context bucket of the longest request (contextBucket) x row tile
+//                                       ceil(R / kTileRows) (the kernels switch at each multiple
 //                                       of 8 rows: a step the line of one tile cannot carry).
 //                                       Sample: pass wall - drafter wall - GPU idle inside the pass + the host gap
 //                                       since the previous decode pass (so the price is the pass-to-pass cycle).
@@ -26,6 +26,11 @@
 //   every request drafts) keeps its value instead of drifting. Every sample of a fitted term
 //   is clamped into its prediction +- [1 - kLow, kHigh - 1] x the pass prediction (Sushi's 0.7-1.5 rule), so one
 //   stall or a disturbed pass cannot pose as the machine's speed.
+//   A disturbance only adds time. So a pass that took less than kLow of its price is no outlier: the price is that of
+//   a slower machine, a disturbed one that has recovered. Its terms come down to the pass at once, their slopes with
+//   them, and keep one sample's weight (Fit::lower). Clamped and down-weighted as outliers, such passes were not
+//   believed: after 140 disturbed passes at the start of a server a drafting request was priced at 164 ms of waiting,
+//   24 probes in the next 2,000 passes that waited 1-22 ms moved that to 141, and nothing was drafted (M4 Pro, 12-24).
 //
 //   Acceptance. Stage A (before the drafter): chance that request r's draft at depth k is kept = q_1 ... q_k, with q_d
 //   = r's decayed realised conditional rate at depth d shrunk (kShrink labels) toward the engine-wide pooled rate
@@ -87,7 +92,7 @@ inline constexpr uint32_t kRowBound=32;
 // shows a cost step at every multiple of 8 rows (4 rows 53.9 ms, 8 76.6, 12 108.9, 16 121.8).
 inline constexpr uint32_t kTileRows=8;
 
-// StepCosts::Online::bucket (runtime/draft/StepCosts.cpp), header-only for the CPU tests (a test checks they agree).
+// Histories with their own prices: below 2,048 tokens, then each power of two.
 inline unsigned contextBucket(uint32_t history) {return history<2048 ? 0u : std::bit_floor(history);}
 
 // Recursive least squares in K coefficients with directional forgetting (Kulhavy): each pass forgets 1/kMemory of
@@ -126,7 +131,7 @@ template<size_t K> struct Fit {
         } else {
             const double r=std::fabs(y-predict(x));
             if (scale>0 && r>kHuber*scale) w=kHuber*scale/r;
-            scale=kForget*scale+(1.0-kForget)*std::min(r,kHuber*scale);
+            scale=scale>0 ? kForget*scale+(1.0-kForget)*std::min(r,kHuber*scale) : r;
             Vec v{};
             double s=0;
             for (size_t i=0;i<K;++i) {for (size_t j=0;j<K;++j) v[i]+=a[i][j]*x[j]; s+=x[i]*v[i];}
@@ -154,6 +159,13 @@ template<size_t K> struct Fit {
         // prediction.
         if (x[0]!=0)
             for (size_t i=1;i<K;++i) if (theta[i]<0) {theta[0]+=theta[i]*x[i]/x[0]; theta[i]=0;}
+    }
+    // Brings the line down to a sample below it, with its slopes, and forgets all but one sample's weight.
+    void lower(const Vec &x,double y) {
+        const double part=y/predict(x);
+        *this=seedCopy();
+        for (double &t:theta) t*=part;
+        scale=(1.0-kLow)*y;
     }
     // A copy with the coefficients and at most one sample of information (a new context bucket starts from it).
     [[nodiscard]] Fit seedCopy() const {
@@ -202,24 +214,29 @@ public:
             if (!(band>0)) return y;  // a term's first sample too: the band comes from the pass and the recent passes
             return std::clamp(y,pred-(1.0-kLow)*band,pred+(kHigh-1.0)*band);
         };
+        const bool stale=modelMs+draftMs+waitMs<kLow*p.total();
+        const auto learn=[&](Fit<3> &f,const Fit<3>::Vec &x,double y,double pred) {
+            const bool lower=stale && y<pred;
+            if (lower) f.lower(x,y);
+            f.observe(x,lower ? y : std::max(0.0,fitted(y,pred,f.count,3)));
+        };
         const Regime g{bucket,tileOf(s)};
         auto it=model_.find(g);
         if (it==model_.end()) {
             const ModelFit *near=nearest(g);
             it=model_.emplace(g,near ? near->seedCopy() : ModelFit{}).first;
         }
-        auto &m=it->second;
-        m.observe(modelX(s),std::max(0.0,fitted(modelMs,p.model,m.count,3)));
-        if (s.drafting && draftMs>0)
-            draft_.observe({1.0,double(s.drafting),double(s.drafted)},std::max(0.0,fitted(draftMs,p.draft,draft_.count,3)));
+        learn(it->second,modelX(s),modelMs,p.model);
+        if (s.drafting && draftMs>0) learn(draft_,{1.0,double(s.drafting),double(s.drafted)},draftMs,p.draft);
         // The cold-start sweep's GPU idle is a cold store's (ad1: 29-37 ms in the first passes against 3-6 later), rising
         // with the sweep's rows only by coincidence: it identifies model and draft, not wait.
         const double model=std::max(0.0,fitted(modelMs,p.model,1,4)),wait=std::max(0.0,fitted(waitMs,p.wait,1,3));
         const double draft=s.drafting && draftMs>0 ? std::max(0.0,fitted(draftMs,p.draft,1,3)) : 0.0;
-        if (waitSample) wait_.observe({1.0,double(s.real),double(s.drafting)},std::max(0.0,fitted(waitMs,p.wait,wait_.count,3)));
+        if (waitSample) learn(wait_,{1.0,double(s.real),double(s.drafting)},waitMs,p.wait);
         if (waitSample) {  // not from the cold-start sweep (its passes run on a cold store)
-            const double total=recentCount_ ? model+draft+wait : modelMs+draftMs+waitMs;
-            recent_=recentCount_ ? kForget*recent_+(1.0-kForget)*total : total;
+            const bool first=!recentCount_ || stale;
+            const double total=first ? modelMs+draftMs+waitMs : model+draft+wait;
+            recent_=first ? total : kForget*recent_+(1.0-kForget)*total;
             ++recentCount_;
         }
     }
@@ -413,11 +430,18 @@ inline std::vector<Cand> ranked(std::span<const Lane> lanes,std::span<const uint
 class Chooser {
 public:
     explicit Chooser(bool explore=true):explore_(explore) {}
+    // Benchmarks only: every request drafts this many rows a pass and verifies them all, so that a run repeats (0: choose).
+    uint32_t fixedRows=0;
     // Stage A: rows each request asks the drafter for (and expects to verify).
     Plan stageA(std::span<const Ask> asks) {
         const uint32_t n=uint32_t(asks.size());
         Plan p=base(asks);
         if (!n) return p;
+        if (fixedRows) {
+            for (uint32_t i=0;i<n;++i) {p.rows[i]=std::clamp(fixedRows,1u,std::max(1u,asks[i].cap)); p.keep[i]=1;}
+            finish(p);
+            return p;
+        }
         if (!booted_) {
             // Cold start: k rows each, k = 1, 2, ... as far as the caps and the store round allow.
             uint32_t widest=1;

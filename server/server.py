@@ -1,4 +1,4 @@
-# Derived from Splash (Apache-2.0): server/server.py at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+# Derived from Splash (Apache-2.0): server/server.py at upstream commit d40c250f. Modified for the Hy4 engine.
 """HTTP routing and serving-process startup. One table names each endpoint's
 handler; each API's handlers, request conversion and answers live in its
 module in dialects/."""
@@ -1166,7 +1166,7 @@ class FrontendServer(HTTPServer):
 
 
 def parse_args(argv=None):
-    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser = argparse.ArgumentParser(allow_abbrev=False, description="Serve the installed Hy4-flash weights.")
     binary = ROOT / "build/hy4"
     parser.set_defaults(binary=str(binary))
     parser.add_argument("--port", type=int, default=serve_options.DEFAULT_PORT)

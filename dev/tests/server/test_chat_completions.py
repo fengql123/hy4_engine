@@ -1,10 +1,12 @@
-# Derived from Splash (Apache-2.0): dev/tests/server/test_chat_completions.py at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+# Derived from Splash (Apache-2.0): dev/tests/server/test_chat_completions.py at upstream commit d40c250f. Modified for the Hy4 engine.
 import json
 import unittest
 from dataclasses import replace
 
 from dev.tests.server.server_fixtures import (
     FakeRuntime,
+    FakeTokenizer,
+    byte_backend,
     HarnessTestCase,
     Plan,
     chat_body,
@@ -99,14 +101,14 @@ class ChatCompletionTests(HarnessTestCase):
             ("/v1/chat/completions", chat_body(cache_salt="tenant-a")),
             (
                 "/v1/completions",
-                {"model": "f4s", "prompt": "hi", "max_tokens": 1}
+                {"model": "hy4", "prompt": "hi", "max_tokens": 1}
                 | {"cache_salt": "tenant-a"},
             ),
             ("/v1/responses", responses_body(cache_salt="tenant-a")),
             (
                 "/v1/messages",
                 {
-                    "model": "f4s",
+                    "model": "hy4",
                     "max_tokens": 1,
                     "messages": [{"role": "user", "content": "hi"}],
                     "cache_salt": "tenant-a",
@@ -182,7 +184,7 @@ class ChatCompletionTests(HarnessTestCase):
         )
         with openai_client(harness) as client:
             response = client.chat.completions.create(
-                model="f4s",
+                model="hy4",
                 messages=[{"role": "user", "content": "hello"}],
                 temperature=0,
             )
@@ -194,17 +196,25 @@ class ChatCompletionTests(HarnessTestCase):
         self.assertEqual(response.usage.prompt_tokens_details.cached_tokens, 1)
 
     def test_usage_counts_reasoning_tokens_before_a_call_from_the_reasoning(self):
-        # Where a call may follow, its tag ends the reasoning, and a later
-        # </think:opensource> is dropped from the text.
-        # The fake vocabulary's </think:opensource> is token 26, and token 5 is a call,
-        # which begins with <tool_call>.
+        # Exercise the inherited format where the first call ends
+        # reasoning. Token 5 must start with the call itself.
+        tokenizer = FakeTokenizer()
+        syntax = HY4.call_syntax
+        tokenizer.fragments[5] = tokenizer.fragments[5].replace(
+            syntax.calls_open, ""
+        ).replace(syntax.calls_close, "")
+        tokenizer.backend_tokenizer = byte_backend(tokenizer.fragments)
         harness = self.harness(
             FakeRuntime(Plan([[1], [5], [26], [27]])),
-            chat_format=replace(HY4, think_end_id=26, call_open_id=5),
+            tokenizer=tokenizer,
+            chat_format=replace(
+                HY4, think_end_id=26, call_open_id=5, calls_end_reasoning=True,
+                call_syntax=replace(syntax, calls_open="", calls_close=""),
+            ),
         )
         with openai_client(harness) as client:
             response = client.chat.completions.create(
-                model="f4s",
+                model="hy4",
                 messages=[{"role": "user", "content": "hello"}],
                 tools=[{"type": "function", "function": {"name": "weather"}}],
                 temperature=0,

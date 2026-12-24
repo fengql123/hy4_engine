@@ -1,5 +1,5 @@
-# Derived from Splash (Apache-2.0): dev/tests/server/test_custom_tools.py at upstream commit d40c250f. Modified for the Hy4 F4s engine.
-"""Custom (freeform) Responses tools, such as Codex's apply_patch: the model
+# Derived from Splash (Apache-2.0): dev/tests/server/test_custom_tools.py at upstream commit d40c250f. Modified for the Hy4 engine.
+"""With a custom (freeform) Responses tool, the model
 calls a function of one string, and the API sees custom_tool_call items."""
 
 import json
@@ -191,7 +191,7 @@ class CustomToolTests(HarnessTestCase):
             "POST",
             "/v1/responses",
             {
-                "model": "f4s",
+                "model": "hy4",
                 "previous_response_id": first["id"],
                 "tools": [APPLY_PATCH],
                 "input": [

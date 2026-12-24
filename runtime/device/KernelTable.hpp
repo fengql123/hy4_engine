@@ -27,8 +27,11 @@ public:
     return (uint64_t(f) << 56) | (shape & ((uint64_t{1} << 56) - 1));
   }
   static constexpr uint64_t trunkKey(uint32_t k, uint32_t n, uint32_t block, bool readout, uint32_t rate) noexcept {
-    return key(KernelFamily::Trunk, (uint64_t(k) << 36) ^ (uint64_t(n) << 14) ^ (uint64_t(block) << 4) ^
-                                        (uint64_t(rate & 0x3ff) << 46) ^ uint64_t(readout));
+    // Keep K and rate disjoint. For example, n40 K8192 and n48 K16384
+    // can share the same output width. Packing K above bit 35 aliased them.
+    // Bits 0, 1..8, 9..28, 29..45, 46..55 hold readout, block, N, K, rate.
+    return key(KernelFamily::Trunk, uint64_t(readout) | (uint64_t(block) << 1) | (uint64_t(n) << 9) |
+                                        (uint64_t(k) << 29) | (uint64_t(rate) << 46));
   }
   static constexpr uint64_t routerKey(uint32_t k, uint32_t n) noexcept {
     return key(KernelFamily::Router, (uint64_t(k) << 20) | n);
@@ -38,14 +41,9 @@ public:
   static constexpr uint64_t expertKey(uint32_t group) noexcept { return key(KernelFamily::Expert, group); }
   static constexpr uint64_t kvbKey() noexcept { return key(KernelFamily::KvB, 0); }
 
-  // The variant for (unit, rows): a calibration probe first, then a family force (HY4_KERNEL_FORCE, check
-  // runs), then the measured table; 0 (the seed) otherwise.
+  // A calibration probe takes priority over the measured table. Zero selects the seed.
   int16_t choice(uint64_t unit, uint32_t rows) const noexcept {
     if (probe_.active && probe_.unit == unit && probe_.rows == rows) return probe_.variant;
-    if (forced_) {
-      const int16_t f = forceOf(KernelFamily(unit >> 56));
-      if (f) return f;
-    }
     if (!measured_ || rows > kMaxRows) return 0;
     for (const auto &e : entries_)
       if (e.unit == unit) return e.variant[rows];
@@ -71,10 +69,6 @@ public:
 
 private:
   KernelTable();
-  int16_t forceOf(KernelFamily f) const noexcept {
-    const auto i = uint32_t(f);
-    return i < force_.size() ? force_[i] : int16_t(0);
-  }
   struct Entry {
     uint64_t unit;
     std::array<int16_t, kMaxRows + 1> variant{};
@@ -86,8 +80,7 @@ private:
     int16_t variant = 0;
   } probe_;
   std::vector<Entry> entries_;
-  std::array<int16_t, 8> force_{};
-  bool forced_ = false, mode_ = true, measured_ = false;
+  bool mode_ = true, measured_ = false;
 };
 
 // Trunk variant codes (0 = the seed's rule).
@@ -107,6 +100,6 @@ struct TrunkVariant {
 inline constexpr std::array<std::array<uint8_t, 2>, 7> kTrunkChains{
     {{1, 2}, {2, 1}, {2, 2}, {4, 2}, {2, 4}, {1, 4}, {1, 8}}};
 // Router codes: 1 r_gemv, 2 r10mma (matrix), 3 r_full. Expert codes: 1 narrow, 2 wide.
-// kv_b codes: 1 packed t_kvb_R, 2 t_kvb_mma / mmd tiles, 3 the bf16 absorb / expand kernels.
+// kv_b codes: 1 packed t_kvb_R, 2 t_kvb_mma / mmd tiles, 3 from earlier tables maps to 2.
 
 } // namespace splash::metal

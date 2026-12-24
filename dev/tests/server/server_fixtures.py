@@ -1,4 +1,4 @@
-# Derived from Splash (Apache-2.0): dev/tests/server_fixtures.py at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+# Derived from Splash (Apache-2.0): dev/tests/server_fixtures.py at upstream commit d40c250f. Modified for the Hy4 engine.
 import sys
 """What the server tests share: fakes of the native engine, its process, the
 tokenizer and the grammar compiler; the harness that serves a frontend over
@@ -896,7 +896,11 @@ def make_frontend(
         # A runtime that runs engines serves what they announce.
         runtime.capabilities = capabilities
     if chat_templates is None:
-        chat_templates = ChatTemplates(tokenizer)
+        chat_templates = ChatTemplates(
+            tokenizer,
+            opens_own_message=chat_format.opens_own_message,
+            template_efforts=chat_format.template_efforts,
+        )
     return request_frontend.Frontend(
         tokenizer,
         backend,
@@ -945,7 +949,7 @@ class Harness:
         queue_size=4,
         timeout=2,
         max_context=128,
-        model="f4s",
+        model="hy4",
         request_logger=lambda _record: None,
         constraint_factory=None,
         io_timeout=None,
@@ -1061,7 +1065,7 @@ class HarnessTestCase(unittest.TestCase):
 
 def chat_body(**extra):
     body = {
-        "model": "f4s",
+        "model": "hy4",
         "messages": [{"role": "user", "content": "hello"}],
         "temperature": 0,
     }
@@ -1071,7 +1075,7 @@ def chat_body(**extra):
 
 def responses_body(**extra):
     body = {
-        "model": "f4s",
+        "model": "hy4",
         "input": [
             {
                 "type": "message",
@@ -1087,7 +1091,7 @@ def responses_body(**extra):
 
 def anthropic_body(**extra):
     body = {
-        "model": "f4s",
+        "model": "hy4",
         "messages": [{"role": "user", "content": "hello"}],
         "max_tokens": 16,
         "temperature": 0,

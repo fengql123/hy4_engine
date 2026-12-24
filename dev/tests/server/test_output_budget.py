@@ -1,4 +1,4 @@
-# Derived from Splash (Apache-2.0): dev/tests/server/test_output_budget.py at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+# Derived from Splash (Apache-2.0): dev/tests/server/test_output_budget.py at upstream commit d40c250f. Modified for the Hy4 engine.
 import json
 import unittest
 from unittest import mock
@@ -29,7 +29,7 @@ class OutputBudgetTests(HarnessTestCase):
         self.addCleanup(backend.close)
         # No server option bounds the output of a request that names no
         # limit: it may use what the two-token prompt leaves of the window.
-        app = make_frontend(tokenizer, backend, "f4s", 40000, 1, 2)
+        app = make_frontend(tokenizer, backend, "hy4", 40000, 1, 2)
         self.assertEqual(
             app.prepare(chat_body(), deadline=FOREVER).max_new_tokens, 39998
         )

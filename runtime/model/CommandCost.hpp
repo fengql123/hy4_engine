@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): runtime/model/CommandCost.hpp at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+// Derived from Splash (Apache-2.0): runtime/model/CommandCost.hpp at upstream commit d40c250f. Modified for the Hy4 engine.
 #pragma once
 
 // What a prefill command may hold (CommandLimits) and what a command or pass does in the model's units
@@ -80,6 +80,7 @@ struct CommandSample final {
   double wallMilliseconds = 0.0;
   double imageEncodeMilliseconds = 0.0;   // the encode command ahead of a prefill (Runtime::prefillAsync)
   bool representative = true;             // false when the completion added work (the Neural Engine FFN's rerun)
+  bool ran = true;                        // false when the pass's results were read back and nothing ran
 };
 
 // What planning asks a model. Engine thread, no command in flight; no allocation beyond the result.

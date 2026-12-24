@@ -1,4 +1,4 @@
-# Derived from Splash (Apache-2.0): server/chat_templates.py at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+# Derived from Splash (Apache-2.0): server/chat_templates.py at upstream commit d40c250f. Modified for the Hy4 engine.
 """Choose the chat templates once at startup, with later system messages.
 
 Agent clients add a system message after the first message (request

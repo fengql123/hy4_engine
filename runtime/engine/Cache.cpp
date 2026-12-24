@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): runtime/engine/Cache.cpp at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+// Derived from Splash (Apache-2.0): runtime/engine/Cache.cpp at upstream commit d40c250f. Modified for the Hy4 engine.
 #include "engine/Cache.hpp"
 
 #include "AwakeClock.hpp"
@@ -18,21 +18,6 @@
 #include <utility>
 #include <cstdio>
 #include <cstdlib>
-
-namespace {
-// HY4_TIER_LOG=1, off by default: KV tier writes, their
-// start, refusal and landing, with the writes in flight by class.
-bool tierLog() {
-  static const bool on = [] {
-    const char *v = std::getenv("HY4_TIER_LOG");
-    return v && *v && v[0] != '0';
-  }();
-  return on;
-}
-double tierNowMs() {
-  return std::chrono::duration<double, std::milli>(splash::AwakeClock::now().time_since_epoch()).count();
-}
-} // namespace
 
 namespace splash::engine {
 namespace {
@@ -2745,21 +2730,11 @@ Cache::LeafReclaim Cache::demoteKv(const Walk &walk, uint64_t block) {
   // Do not discard a disk copy for a transfer that cannot start yet.
   if (!tier_->canDemote(WriteClass::Reclaim)) {
     ++kvTier_.demotionsRefused;
-    if (tierLog()) {
-      std::fprintf(stderr, "MEASURED tier reclaim refused (share) block %llu at %.3f ms, in flight %d,",
-                   static_cast<unsigned long long>(block), tierNowMs(), static_cast<int>(transfersInFlight(walk)));
-      [&] { unsigned c[3]{}; for (const Write &w : writes_) ++c[static_cast<size_t>(w.write)]; std::fprintf(stderr, " cache writes reclaim %u persist %u spill %u, restores %zu\n", c[0], c[1], c[2], restores_.size()); }();
-    }
     return room();
   }
   std::shared_ptr<KvDiskSlot> slot = acquireDiskSlot(pool_.form(kv_.page(block)), model::DiskBudget::Draw::Cache,
                                                      kvNeededByStateInUse(block));
   if (!slot) {
-    if (tierLog()) {
-      std::fprintf(stderr, "MEASURED tier reclaim refused (slot) block %llu at %.3f ms, in flight %d,",
-                   static_cast<unsigned long long>(block), tierNowMs(), static_cast<int>(transfersInFlight(walk)));
-      [&] { unsigned c[3]{}; for (const Write &w : writes_) ++c[static_cast<size_t>(w.write)]; std::fprintf(stderr, " cache writes reclaim %u persist %u spill %u, restores %zu\n", c[0], c[1], c[2], restores_.size()); }();
-    }
     return room();
   }
   // Making room may have taken the states the leaf was kept for; it then
@@ -2775,12 +2750,6 @@ Cache::LeafReclaim Cache::demoteKv(const Walk &walk, uint64_t block) {
   kv_.setSlot(block, std::move(slot));
   kv_.setTransfer(block, KvCache::Transfer::Draining);
   writes_.push_back({block, WriteClass::Reclaim, std::move(transfer)});
-  if (tierLog()) {
-    std::fprintf(stderr, "MEASURED tier reclaim write start block %llu bytes %llu at %.3f ms,",
-                 static_cast<unsigned long long>(block),
-                 static_cast<unsigned long long>(tier_->slotBytes(pool_.form(kv_.page(block)))), tierNowMs());
-    [&] { unsigned c[3]{}; for (const Write &w : writes_) ++c[static_cast<size_t>(w.write)]; std::fprintf(stderr, " cache writes reclaim %u persist %u spill %u, restores %zu\n", c[0], c[1], c[2], restores_.size()); }();
-  }
   return LeafReclaim::Started;
 }
 
@@ -3016,10 +2985,6 @@ bool Cache::pollTierTransfers() {
     const uint64_t block = entry->block;
     const WriteClass write = entry->write;
     const bool written = entry->transfer->finish();
-    if (tierLog())
-      std::fprintf(stderr, "MEASURED tier write landed class %d block %llu written %d after %.3f ms at %.3f ms\n",
-                   static_cast<int>(write), static_cast<unsigned long long>(block), static_cast<int>(written),
-                   std::chrono::duration<double, std::milli>(AwakeClock::now() - entry->started).count(), tierNowMs());
     entry = writes_.erase(entry);
     kv_.setTransfer(block, KvCache::Transfer::None);
     progressed = true;
@@ -3145,9 +3110,6 @@ PersistStatus Cache::persist(uint64_t block, bool head) {
       kv_.setSlot(id, std::move(slot));
       kv_.setTransfer(id, KvCache::Transfer::Draining);
       writes_.push_back({id, WriteClass::Persist, std::move(transfer)});
-      if (tierLog())
-        std::fprintf(stderr, "MEASURED tier persist write start block %llu at %.3f ms, cache writes %zu\n",
-                     static_cast<unsigned long long>(id), tierNowMs(), writes_.size());
       inFlight = true;
     }
     if (inFlight || !from)

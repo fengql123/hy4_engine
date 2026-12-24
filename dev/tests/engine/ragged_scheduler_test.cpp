@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): dev/tests/engine/ragged_scheduler_test.cpp at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+// Derived from Splash (Apache-2.0): dev/tests/engine/ragged_scheduler_test.cpp at upstream commit d40c250f. Modified for the Hy4 engine.
 // The scheduler (engine::Scheduler): its phases, decode commands and debt,
 // and the prefill rules: grouping, passes and cuts sized from the last
 // command's time, the per-layer pair bound, joins, order and aging, and a
@@ -407,7 +407,7 @@ void testDecodeOverpaymentIsCredit() {
       ++decodes;
     }
   }
-  require(decodes == (std::getenv("HY4_DECODE_CREDIT") && std::string_view(std::getenv("HY4_DECODE_CREDIT")) == "0" ? 10u : 9u),
+  require(decodes == 9u,
           "decode did not repay its share of five units in the expected number of commands");
 }
 
@@ -614,6 +614,23 @@ void testPriorityPrecedesWorkKindAlternation() {
   const BatchPlan plan = sim.plan();
   require(plan.kind == WorkKind::Prefill && plan.items[0].requestId == 2,
           "work-kind alternation overrode request priority");
+}
+
+// A repeated prompt's results are read back: its passes run nothing, and the prompts beside it need no decode
+// command between them. A pass that ran gives decode the next turn, timed or not.
+void testAPromptPassThatRanNothingIsNoTurn() {
+  DenseSim sim;
+  sim.decoder(1);
+  completeDecode(sim);
+  for (uint64_t id = 2; id < 5; ++id) {
+    sim.lane(id, 0, 100);
+    const BatchPlan plan = sim.plan();
+    require(plan.kind == WorkKind::Prefill && plan.items[0].requestId == id,
+            "a decode command ran between prompts that ran nothing");
+    completePrefill(sim, plan, {.ran = id == 4});
+  }
+  sim.lane(5, 0, 100);
+  require(sim.plan().kind == WorkKind::Decode, "a prompt pass that ran did not give decode its turn");
 }
 
 void testPrefillCommandContainsOnePriorityTier() {
@@ -1948,6 +1965,7 @@ constexpr test::TestCase kTests[] = {
     {"testAUnitsWaitEndsWithItsReason", testAUnitsWaitEndsWithItsReason},
     {"testAUnitsWaitLastsOneUnitsTime", testAUnitsWaitLastsOneUnitsTime},
     {"testPriorityPrecedesWorkKindAlternation", testPriorityPrecedesWorkKindAlternation},
+    {"testAPromptPassThatRanNothingIsNoTurn", testAPromptPassThatRanNothingIsNoTurn},
     {"testPrefillCommandContainsOnePriorityTier", testPrefillCommandContainsOnePriorityTier},
     {"testHighestRunnablePriority", testHighestRunnablePriority},
     {"testResourceSuspensionReplaysFromCache", testResourceSuspensionReplaysFromCache},

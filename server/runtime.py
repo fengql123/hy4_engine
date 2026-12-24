@@ -1,4 +1,4 @@
-# Derived from Splash (Apache-2.0): server/runtime.py at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+# Derived from Splash (Apache-2.0): server/runtime.py at upstream commit d40c250f. Modified for the Hy4 engine.
 """Thin multiplexed subprocess client for the Splash native protocol.
 
 The native scheduler owns execution. Calls accepted under ``pending_limit``

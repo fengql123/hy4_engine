@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): runtime/metal/kernels/common/lane_bindings.h at upstream commit d40c250f. Unchanged.
+// Derived from Splash (Apache-2.0): runtime/metal/kernels/common/lane_bindings.h at upstream commit d40c250f. Modified for the Hy4 engine.
 #pragma once
 
 #include "metal/abi/ExecutionGeometry.h"
@@ -9,9 +9,7 @@
 // written in place, and turns a function's into branches. Eight lanes are
 // the most this binding form holds: the kernel that binds the most per-lane
 // tensors (block_indexer_commit, three) reaches buffer index 28 of Metal's 31.
-// a build of more lanes (HY4_LANES above 8) keeps these kernels compiled but never dispatches them: its
-// lane-batched dispatches take the address-table form (HY4_LANE_TABLE, *_lt kernels).
-static_assert(SPLASH_MAXIMUM_BATCH_WIDTH >= 8, "one binding per lane");
+static_assert(SPLASH_MAXIMUM_BATCH_WIDTH == 8, "one binding per lane");
 #define SPLASH_LANE_BINDING(lane, lane0, lane1, lane2, lane3, lane4, lane5, lane6, lane7)                      \
   ((lane) == 0   ? (lane0)                                                                                     \
    : (lane) == 1 ? (lane1)                                                                                     \

@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): dev/tests/engine/slot_recycler_test.cpp at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+// Derived from Splash (Apache-2.0): dev/tests/engine/slot_recycler_test.cpp at upstream commit d40c250f. Modified for the Hy4 engine.
 // The order a store's slots are recycled in (model::SlotRecycler, ARC): free
 // slots first, never a slot of the claiming load, scans spare the frequent,
 // compactions keep ARC's bounds, and a claim allocates nothing.

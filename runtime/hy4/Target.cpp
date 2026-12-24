@@ -2,12 +2,16 @@
 // The Hy4-flash path of Splash's Hy4FlashTarget. One host load per
 // routed layer covers all its tiles. A verify block is a contiguous path.
 #include "hy4/Target.hpp"
+#include "hy4/Rotary.hpp"
+#include "device/KernelCalibration.hpp"
 #include "device/KernelTable.hpp"
+#include <atomic>
 #include <functional>
 #include <map>
+#include <numeric>
 #include <string_view>
+#include <thread>
 #include "AwakeClock.hpp"
-#include "draft/DraftPolicy.hpp"
 #include "hy4/Activation.hpp"
 #include "metal/abi/VerifyTree.h"
 #include "metal/abi/StateCodec.h"
@@ -20,36 +24,8 @@
 #include <cstring>
 #include <cstdio>
 
-#ifdef HY4_COMPARE_ROWS
-#include "tests/w/RowCheck.hpp"
-#elif defined(HY4_TAP)
-#define HY4_CHECK(site,buffer,width) capture(graph,command,layer,site,buffer,width)
-#else
-#define HY4_CHECK(site,buffer,width)
-#endif
-
 namespace splash::hy4 {
-bool laneTableOn() {
-  static const bool on = [] {
-    const char *e = std::getenv("HY4_LANE_TABLE");
-    const bool wide = SPLASH_MAXIMUM_BATCH_WIDTH > 8;
-    if (!e || !*e) return wide;
-    if (std::string_view(e) == "1") return true;
-    if (std::string_view(e) != "0") throw std::invalid_argument("HY4_LANE_TABLE must be 0 or 1");
-    if (wide) throw std::invalid_argument("HY4_LANE_TABLE=0 (one bound buffer a lane) holds at most 8 lanes");
-    return false;
-  }();
-  return on;
-}
-namespace { uint32_t *kvRanges=nullptr; uint32_t kvRangeLayers=0; BiasCounters biasTotals; }
-// the batched draft's forms (HY4_DRAFT_LANES, HY4_DRAFT_EMBED; default on, =0 restores the per-lane
-// attention / KV writes and the per-row embedding), settable for in-process checks.
-namespace {
-bool envOn(const char *name) { const char *e=std::getenv(name); return !e || !*e || std::string_view(e)!="0"; }
-bool draftLanesForm=envOn("HY4_DRAFT_LANES"), draftEmbedForm=envOn("HY4_DRAFT_EMBED");
-}
-void Target::setDraftForms(bool lanes,bool embed) { draftLanesForm=lanes; draftEmbedForm=embed; }
-std::pair<bool,bool> Target::draftForms() { return {draftLanesForm,draftEmbedForm}; }
+namespace { BiasCounters biasTotals; }
 float expertBias() {
     static const float penalty=[] {
         const char *e=std::getenv("HY4_EXPERT_BIAS");
@@ -67,22 +43,11 @@ float expertBias() {
     return penalty;
 }
 BiasCounters biasCounters() {return biasTotals;}
-void kvRangeReport(const char *tag) {
-    if (!kvRanges) return;
-    for (uint32_t l=0;l<kvRangeLayers;++l) {
-        uint32_t *s=kvRanges+l*8;
-        float r,v,k,sum; std::memcpy(&r,s,4); std::memcpy(&v,s+1,4); std::memcpy(&k,s+2,4); std::memcpy(&sum,s+4,4);
-        std::printf("MEASURED kv_ranges %s layer %u rows %u rope_max %.4f latent_v_max %.4f latent_k_max %.4f "
-                    "max_ratio %.4f mean_row_ratio %.4f rows_rope_larger %u\n",tag,l,s[3],r,v,k,v>0?r/v:0.0f,
-                    s[3]?sum/s[3]:0.0f,s[5]);
-        std::memset(s,0,32);
-    }
-}
 kv::Layout pagesFor(const format::Manifest &m) {
     kv::Layout l;
     l.attentionLayers=m.descriptor.layers;
     l.kvHeads=1; l.headDimension=HY4_KV_SLOT;
-    l.format=kvInt8()?kv::Format::Int8:kv::Format::BFloat16;
+    l.format=kv::Format::Int8;
     l.valuesTokenMajor=true;
     l.windowTokens=m.descriptor.window;
     l.indexedLayers=m.descriptor.sparseLayers;
@@ -97,26 +62,11 @@ constexpr uint64_t bf16Bytes = 2, f32Bytes = 4;
 constexpr uint32_t kChunkRows = SPLASH_PREFILL_TOKEN_BUDGET;
 constexpr uint32_t kLanes = SPLASH_MAXIMUM_BATCH_WIDTH;
 constexpr uint32_t kTokenHistoryLayers = 4;
-// A decode step's attention: key splits of a DSA layer's rows (a window layer's half), for steps of at most
-// splitAttentionRows_ rows (more: hy4_mla_attend).
 constexpr uint32_t kAttendSplits = 8;      // splits of a DSA decode row's keys (window rows: half)
-constexpr uint32_t kAttendSplitsMax = 32;  // scratch capacity; HY4_ATTEND_SPLITS=dsa,window (benchmark A/B)
-inline std::pair<uint32_t,uint32_t> parseAttendSplits(const char *variable,std::pair<uint32_t,uint32_t> v) {
-  if (const auto *e=std::getenv(variable); e && *e) {
-    unsigned a=0,b=0;
-    if (std::sscanf(e,"%u,%u",&a,&b)!=2 || !a || !b || a>kAttendSplitsMax || b>kAttendSplitsMax)
-      throw std::invalid_argument(std::string("expected ")+variable+"=dsa,window within 1..32");
-    v={a,b};
-  }
-  return v;
-}
-// A one-row pass splits its keys twice as finely (16 DSA, 8 window): 1-row attention 3.26 -> 2.99 ms (int8),
-// 3.29 -> 2.96 ms (bf16) at 2,048, busy down 0.08-0.22 ms; verify blocks keep 8,4 (16,8 cost their 4-row passes
-// 0.14 ms). At 8,192 (int8) 3.30 -> 3.03 ms, 16,16 and 24,8
-// no better. HY4_ATTEND_SPLITS1 sets the one-row splits (benchmark A/B).
+constexpr uint32_t kAttendSplitsMax = 32;  // scratch capacity
 inline std::pair<uint32_t,uint32_t> attendSplits(uint32_t rows) {
-  static const auto all=parseAttendSplits("HY4_ATTEND_SPLITS",{kAttendSplits,kAttendSplits/2});
-  static const auto one=parseAttendSplits("HY4_ATTEND_SPLITS1",{2*kAttendSplits,kAttendSplits});
+  constexpr std::pair all{kAttendSplits,kAttendSplits/2};
+  constexpr std::pair one{2*kAttendSplits,kAttendSplits};
   return rows==1?one:all;
 }
 constexpr uint32_t kTokenHistoryRow = HY4_TOKEN_HISTORY_HEADS * HY4_TOKEN_HISTORY_DIM;
@@ -135,11 +85,10 @@ struct Slot final {
   MetalBuffer lanes;       // SplashLaneRows [tiles][kLanes], tile-local rows
   MetalBuffer tokenHistoryRows;  // bf16 [4][rows][16][96]
   MetalBuffer tokenHistoryMask;  // u32 [4][rows]
-  MetalBuffer embedRows;   // token IDs, selected column blocks and a row permutation
+  MetalBuffer embedRows;   // token IDs
   // The current DSA layer's BF16 token keys. Later tiles pool the groups crossing tile boundaries.
   MetalBuffer indexKeys;
-  // HY4_LANE_BATCH: a decode pass's indexer item lists (uint4: pool groups, pending copies, score batches), written
-  // with the row info; allocated only with the switch.
+  // A decode pass writes its indexer lists with the row info (pool groups, pending copies and score batches).
   MetalBuffer laneItems;
 };
 
@@ -149,10 +98,10 @@ struct Scratch {
               denseGateUp,denseActivation,routerLogits,combined,sharedGateUp,sharedActivation,routed,
               tokenHistoryEmbedding,tokenHistoryKeys,tokenHistoryQueries,tokenHistoryValue,headNormed,post,sharedOut,chosen,
               routeWeights,latentRows,frequencies,mixPartials,guessMix,indexQuery,indexWeights,
-              indexSelected,indexScores,indexPool,attendParts,attendMaxima,input,output,guessX,
+              indexSelected,indexScores,indexPool,attendParts,attendMaxima,output,guessX,
               guessNormed,guessPost,guessIds,guessScores,guessWeights;
   MetalBuffer earlyIds,lateIds,earlySlots,aheadStreams;
-  MetalBuffer laneScores;  // HY4_LANE_BATCH: index scores of a decode pass's rows (kLaneScoreRows x stride)
+  MetalBuffer laneScores;  // index scores of a decode pass's rows (kLaneScoreRows x stride)
   MetalBuffer exactChosen; // Routing penalty: the exact picks beside the biased ones (HY4_EXPERT_BIAS > 0 only)
   MetalBuffer present;     // Routing penalty: [layer][expert] 1 if the expert has a record (HY4_EXPERT_BIAS > 0 only)
 };
@@ -185,84 +134,53 @@ struct Target::Impl {
     uint32_t tileRows_,stripRows_=PrefillTiles::window;
     Scratch s_;
     Slot slot_;
+    std::vector<MetalBuffer Scratch::*> scratchOwners_;
     // Prefill memory: the slot of a prompt command, which no decode or
     // draft touches. A command that runs in layer passes keeps its rows'
     // streams and inputs here while other lanes decode between its passes
     // (BatchPlan::passes; Splash's prefill memory, QwenTarget).
     Slot prefill_;
+    // The drafter's inputs. They are its own so that the target's next ones can be written while it runs.
+    Slot draft_;
+    MetalBuffer draftPrevious_,draftRows_,draftDraws_,allGroups_;
     MetalBuffer current_;
-    MetalBuffer kvRanges_;
     // kvPack4: a prompt chunk's packed pages of one layer as INT8 pages (hy4_kv_unpack), and the table that finds them.
     static constexpr uint32_t kInt8LayerPageBytes=2*kv::kPageTokens*(HY4_KV_SLOT+4), kUnpackRows=16;
     uint32_t unpackPages_=0;
-    MetalBuffer unpacked_,unpackedTable_;
+    MetalBuffer unpacked_,unpackedTable_,kvPanel_;
+    // Window attention of prompt tiles from expanded keys and values (hy4/window.metal): the ring of the last 1,024
+    // tokens' keys, rotary keys and values, a pass's logits and the gathered latents of a product. They take scratch
+    // that nothing writes between the tiles of a sliding-window layer: the values the page-unpack scratch (the DSA
+    // layers' alone), the keys the part of the attended latents above the views there, the logits and latents the
+    // absorbed queries above the gate. `passRows` rows fit the logits at a time; 0: no room, the latent form stays.
+    static constexpr uint32_t kWindowRing=1024,kWindowPrior=512,kWindowKeys=576;
+    struct Window { MetalBuffer keys,values,rope,logits,latent; uint32_t passRows=0; } window_;
     // A decode pass's packed groups decoded once a layer (hy4_kv_need, hy4_kv_gather) into the same scratch.
     bool gather_=false;
     MetalBuffer gatherList_,gatherNeed_;
-    const char *act=fullPrecision()?"f32":"bf16";
-#ifdef HY4_COMPARE_ROWS
-    mutable RowCheck check_;
-#endif
-    bool ahead_=false,beside_=false,rangeCore_=false,wideLinear_=false;
-    bool awake_=true,promptAhead_=true,runAhead_=false,promptRouter_=false;
-    bool matrixIndex_=false;
-    // HY4_LANE_BATCH (default 1; =0: one dispatch per request, as before): a decode pass of 2-8 requests runs its KV write
-    // (kLaneKv), attention (kLaneAttend) and indexer (kLaneIndex) as one dispatch each over the pass's packed rows,
-    // each row's tables picked by its Hy4RowInfo lane (Splash's PagedAttention form). =1 all three; a list of kv,
-    // attend, index (A/B) only those. A one-request pass runs as before in either setting.
-    static constexpr uint32_t kLaneKv=1,kLaneAttend=2,kLaneIndex=4;
-    uint32_t laneBatch_=0;
-    // HY4_LANE_TABLE: the lane-batched kernels reach their lanes' per-lane buffers (page tables, index tables,
-    // pending keys) through one address table a dispatch (CommandGraph::addresses; kernels *_lt) instead of one
-    // bound buffer a lane (Splash's lane bindings, at most 8). 0 = bound (only at width 8), 1 = table.
-    bool laneTable_=false;
+    const char *act="f32";
     ops::KernelCalibration::DraftKernels draftKernels_{};
+    // The panels of the head, of 128 tokens each, a drafter step scores for each lane. Of the first hidden rows' best 64
+    // of 944 panels, a step's own best token lies outside once in 200 proposals.
+    static constexpr uint32_t kDraftPanels=64;
     uint32_t splitAttentionRows_=8;
-    metal::SharedEvent forecast_,meter_;
-    mutable uint64_t meterSerial_=0;
+    metal::SharedEvent forecast_;
+    // Whether a layer's forecast still goes to the store, on the backend's runner, after the GPU went on.
+    std::atomic<bool> naming_{false};
     uint64_t serial_=0;
-    uint32_t absorbRows_=1,expandRows_=1,projectionTile_=0,gatherFrom_=0,sharedMixFrom_=0;
-    uint32_t kvbRows_=0;  // first decode row count on t_kvb_mma (HY4_KVB_ROWS), 0 off
-    uint32_t kvbFrag_=0;  // HY4_KVB_FRAG (t_kvb_mmd at heights 8 / 16), 0 off
+    uint32_t projectionTile_=0,sharedMixFrom_=0;
     metal::WeightPolicy::ProjectionPolicy projection_{};
     Impl(MetalBackend &backend,const Weights &weights,Products &products,prefetch::ExpertStore &store,
          const std::filesystem::path &root,uint32_t tileRows,bool probe)
         :backend_(backend),weights_(weights),layout_(weights.layout),products_(products),store_(store),
          tokenHistory_(root,probe,&store.ssdReaders()),tileRows_(tileRows) {
         if (!tileRows || (tileRows>PrefillTiles::window && tileRows!=2*PrefillTiles::window)) throw std::invalid_argument("Hy4 tile capacity");
-        auto beside=std::getenv("HY4_BESIDE");
-        beside_=!beside || std::string_view(beside)=="1";
-        const auto on=[](const char *name) {
-            const char *value=std::getenv(name);
-            return !value || std::string_view(value)!="0";
-        };
-        if (std::getenv("HY4_LEDGER_LIVE")) meter_=backend.newSharedEvent();
-        // Branch m: on by default (unset or empty = 1); HY4_LANE_BATCH=0 restores one dispatch per request.
-        if (const char *e=std::getenv("HY4_LANE_BATCH"); !e || !*e || std::string_view(e)!="0") {
-            const std::string_view v(e && *e ? e : "1");
-            if (v=="1") laneBatch_=kLaneKv|kLaneAttend|kLaneIndex;
-            else {
-                if (v.find("kv")!=v.npos) laneBatch_|=kLaneKv;
-                if (v.find("attend")!=v.npos) laneBatch_|=kLaneAttend;
-                if (v.find("index")!=v.npos) laneBatch_|=kLaneIndex;
-                if (!laneBatch_) throw std::invalid_argument("HY4_LANE_BATCH must be 0, 1 or a list of kv, attend, index");
-            }
-            std::fprintf(stderr,"MEASURED lane batch kv %d attend %d index %d\n",int(laneBatch_&kLaneKv?1:0),
-                         int(laneBatch_&kLaneAttend?1:0),int(laneBatch_&kLaneIndex?1:0));
-        }
-        laneTable_=laneTableOn();
-        if (laneBatch_) std::fprintf(stderr,"MEASURED lane table %d width %u\n",int(laneTable_),kLanes);
-        ahead_=on("HY4_PREFETCH");
-        awake_=on("HY4_KEEP_AWAKE");
-        runAhead_=ahead_ && beside_ && store.canRunAhead() && on("HY4_CC_RUNAHEAD");
-        promptAhead_=ahead_ && on("HY4_PREFILL_AHEAD");
-        promptRouter_=std::getenv("HY4_PREFILL_ROUTER") && on("HY4_PREFILL_ROUTER");
-        if (ahead_ && on("HY4_CC_GUESS_BESIDE")) forecast_=backend.newSharedEvent();
+        std::fprintf(stderr,"MEASURED lane batch kv 1 attend 1 index 1\n");
+        forecast_=backend.newSharedEvent();
         {
-            auto policy=metal::WeightPolicy::select(backend.capabilities(),false);
+            auto policy=metal::WeightPolicy::select(backend.capabilities());
             draftKernels_=ops::KernelCalibration::of(backend.capabilities()).draftKernels;
-            matrixIndex_=p1Arithmetic() && policy.matrixIndex;
-            if (matrixIndex_) splitAttentionRows_=policy.splitAttentionRows;
+            splitAttentionRows_=policy.splitAttentionRows;
             if (expertBias()>0) {
                 s_.exactChosen=backend.allocateBuffer(uint64_t{kChunkRows}*layout_.expertsPerToken*4,
                                                       metal::BufferStorage::Shared,"BIAS exact picks");
@@ -272,7 +190,7 @@ struct Target::Impl {
                 for (uint32_t l=0;l<layout_.layers;++l)
                     for (uint32_t e=0;e<layout_.experts;++e) mark[uint64_t{l}*layout_.experts+e]=store.present(l,e);
             }
-            if (runAhead_) {
+            {
                 // Every decode pass up to cycleRows splits (as the fork), so the split buffers hold that many rows.
                 const uint64_t rows=std::max(policy.narrowLate,Products::splitRows());
                 const auto slots=rows*layout_.expertsPerToken;
@@ -285,73 +203,87 @@ struct Target::Impl {
                                                        Storage::Private,"forecast streams");
             }
             stripRows_=policy.stripRows;
-            kvbRows_=policy.kvbRows;
-            kvbFrag_=policy.kvbFrag;
-            if (p1Arithmetic()) projection_=policy.projection;
-            const auto mode=policy.matrixRouter?std::string_view("ref"):projectionMode();
-            if (policy.gatherBlocks) gatherFrom_=policy.projectionTile;
-            if (policy.sharedMix) sharedMixFrom_=policy.projectionTile;
-            if (mode=="1" || mode=="absorb") absorbRows_=policy.absorbRows;
-            if (mode=="1" || mode=="expand") expandRows_=policy.expandRows;
-            wideLinear_=mode=="wide" || mode=="ref";
-            rangeCore_=mode=="core" || wideLinear_;
-            if (mode=="matrix" || rangeCore_) projectionTile_=policy.projectionTile;
+            projection_=policy.projection;
+            sharedMixFrom_=policy.projectionTile;
+            projectionTile_=policy.projectionTile;
         }
         const auto allocate=[&](Placed p) {
-#if defined(HY4_COMPARE_ROWS) || defined(HY4_TAP)
-            p.shared=true;
-#endif
             return backend.allocateBuffer(p.bytes,p.shared?metal::BufferStorage::Shared:metal::BufferStorage::Private,p.label);
         };
-        // Reuse private allocations across strictly disjoint phases. A
-        // Metal view keeps the original length checks and hazard tracking.
-        const bool compact=std::getenv("HY4_MEMORY_LIMIT_BYTES") && fullPrecision();
+        // Only the streams, routing results and per-chunk data survive a tile.
+        // Each row below names the same bytes in successive, serial GPU phases.
+        // Use bounded views and keep independent allocations for calibration.
+        uint64_t outputViews=0;   // the longest view at the start of the attended latents
         forEachScratch(layout_,tileRows_,[&](MetalBuffer Scratch::*field,Placed p){
-            if (compact) {
-                // Only the BF16 input adapter uses this workspace.
-                if (field==&Scratch::input) return;
-                // TokenHistory is finished before QKV. Head expansion
-                // consumes outputLatent and gate, after the last Q read.
-                MetalBuffer *owner=nullptr;
-                if (field==&Scratch::heads || field==&Scratch::tokenHistoryValue) owner=&s_.query;
-                if (field==&Scratch::tokenHistoryEmbedding) owner=&s_.gate;
-                // Both dense and shared FFNs follow attention, including
-                // the drafter. Neither projection is live across layers.
-                if (field==&Scratch::denseGateUp || field==&Scratch::sharedGateUp ||
-                    field==&Scratch::tokenHistoryKeys) owner=&s_.queryLatent;
-                if (field==&Scratch::denseActivation || field==&Scratch::sharedActivation ||
-                    field==&Scratch::tokenHistoryQueries) owner=&s_.outputLatent;
-                if (owner && *owner && owner->sizeBytes()>=p.bytes) {
-                    s_.*field=view(*owner,0,p.bytes);
+            if (field==&Scratch::attendParts || field==&Scratch::output) {
+                auto spare=products_.betweenExperts(backend,p.bytes,field==&Scratch::output);
+                if (spare) {
+                    s_.*field=std::move(spare);
                     return;
                 }
             }
-            s_.*field=allocate(p);
+            MetalBuffer *owner=nullptr;
+            // Token history precedes QKV. Expansion follows the last attention
+            // read of Q and absorbed Q. The FFN follows expansion, also in DFly.
+            if (field==&Scratch::tokenHistoryEmbedding) owner=&s_.normed;
+            if (field==&Scratch::tokenHistoryValue || field==&Scratch::heads ||
+                field==&Scratch::routerLogits || field==&Scratch::routed || field==&Scratch::guessX) owner=&s_.query;
+            if (field==&Scratch::tokenHistoryKeys || field==&Scratch::gate ||
+                field==&Scratch::denseGateUp || field==&Scratch::sharedGateUp ||
+                field==&Scratch::combined) owner=&s_.queryLatent;
+            if (field==&Scratch::tokenHistoryQueries || field==&Scratch::indexQuery ||
+                field==&Scratch::denseActivation || field==&Scratch::sharedActivation ||
+                field==&Scratch::branch) owner=&s_.outputLatent;
+            // Split-attention partials live only between attention and merge.
+            if (field==&Scratch::indexScores ||
+                field==&Scratch::laneScores) owner=&s_.attendParts;
+            // The batched draft gather writes one panel per listed tile
+            // while later corrections still need their guessX inputs.
+            const bool correction=field==&Scratch::guessX;
+            const uint64_t panels=ceilDiv(layout_.vocabularySize,128);
+            if (correction && owner->sizeBytes()<p.bytes+kLanes*panels*128*4)
+                owner=nullptr;
+            if (owner && owner->sizeBytes()>=p.bytes) {
+                if (owner==&s_.outputLatent) outputViews=std::max(outputViews,p.bytes);
+                s_.*field=view(*owner,correction?owner->sizeBytes()-p.bytes:0,p.bytes);
+            } else {
+                s_.*field=allocate(p);
+                if (!p.shared) scratchOwners_.push_back(field);
+            }
         });
-        if (std::getenv("HY4_KV_RANGES")) {
-            kvRanges_=backend.allocateBuffer(64*8*4,metal::BufferStorage::Shared,"kv_ranges");
-            std::memset(kvRanges_.contents(),0,64*8*4);
-            kvRanges=contents<uint32_t>(kvRanges_);
-            kvRangeLayers=layout_.layers;
+        // A decode pass: the lanes' verified rows.
+        slot_.capacity=kLanes*std::max(SPLASH_DRAFT_QUERY_ROWS,weights_.draft.block+1);
+        forEachSlot(layout_,{slot_.capacity,tileRows,stripRows_},[&](MetalBuffer Slot::*field,Placed p){slot_.*field=allocate(p);});
+        if (const uint32_t block=weights.draft.block) {
+            using Storage=metal::BufferStorage;
+            const auto shared=[&](uint64_t bytes,const char *label) { return backend.allocateBuffer(bytes,Storage::Shared,label); };
+            draft_.capacity=kLanes*block;
+            draft_.streams=slot_.streams;
+            draft_.rows=shared(draft_.capacity*sizeof(Hy4RowInfo),"draft row info");
+            draft_.positions=shared(draft_.capacity*4ull,"draft positions");
+            draft_.lanes=shared(kLanes*sizeof(SplashLaneRows),"draft lanes");
+            draft_.embedRows=shared((kLanes+1)*4ull,"draft tokens");
+            draftPrevious_=shared(uint64_t{kLanes}*layout_.hiddenSize*activationBytes(),"draft previous rows");
+            draftRows_=shared(draft_.capacity*4ull,"draft proposal rows");
+            draftDraws_=shared(draft_.capacity*sizeof(Hy4Draw),"draft draws");
+            allGroups_=shared(HY4_INDEX_LIST*4ull,"draft dense groups");
+            std::iota(contents<uint32_t>(allGroups_),contents<uint32_t>(allGroups_)+HY4_INDEX_LIST,0u);
         }
-        slot_.capacity=kChunkRows;
-        forEachSlot(layout_,{kChunkRows,tileRows,stripRows_},[&](MetalBuffer Slot::*field,Placed p){slot_.*field=allocate(p);});
+        // One contiguous BF16 kv_b panel serves all wide tiles of a
+        // layer. The next layer overwrites it only after the final expand.
+        const uint64_t maxHeads=std::max(layout_.attentionQueryHeads,layout_.sparseQueryHeads);
+        kvPanel_=allocate({maxHeads*HY4_KV_B_ROWS*HY4_LATENT*bf16Bytes,false,"hy4-kv-panel"});
         prefill_.capacity=kChunkRows;
         forEachSlot(layout_,{kChunkRows,tileRows,stripRows_},[&](MetalBuffer Slot::*field,Placed p){prefill_.*field=allocate(p);});
         if (kvPack4()) {
             // A prompt chunk's unpacked pages of one layer (hy4_kv_unpack), and the page table its rows read them by.
-            const auto *e=std::getenv("HY4_KV_UNPACK_PAGES");   // benchmark: 0 decodes in the attention instead
-            unpackPages_=e && *e ? static_cast<uint32_t>(std::stoul(e)) : 2048;
-            if (unpackPages_) {
-                unpacked_=backend.allocateBuffer(uint64_t{unpackPages_}*kInt8LayerPageBytes,metal::BufferStorage::Shared,
-                                                 "hy4-kv-unpacked",metal::BufferReach::Addressed);
-                unpackedTable_=backend.allocateBuffer(uint64_t{HY4_MAX_HISTORY}/kv::kPageTokens*sizeof(SplashKvPage),
-                                                      metal::BufferStorage::Shared,"hy4-kv-unpacked-table");
-                backend.setTableReach(unpackedTable_,std::array{unpacked_});
-            }
-            const auto *g=std::getenv("HY4_KV_GATHER");   // benchmark: 0 decodes in the attention instead
-            gather_=!(g && std::string_view(g)=="0") && kLanes==8 &&
-                    unpacked_.sizeBytes()>=uint64_t{HY4_GATHER_TOKENS}*(2*HY4_KV_SLOT+8);
+            unpackPages_=2048;
+            unpacked_=backend.allocateBuffer(uint64_t{unpackPages_}*kInt8LayerPageBytes,metal::BufferStorage::Shared,
+                                             "hy4-kv-unpacked",metal::BufferReach::Addressed);
+            unpackedTable_=backend.allocateBuffer(uint64_t{ceilDiv(layout_.nativeContextTokens,kv::kPageTokens)}*sizeof(SplashKvPage),
+                                                  metal::BufferStorage::Shared,"hy4-kv-unpacked-table");
+            backend.setTableReach(unpackedTable_,std::array{unpacked_});
+            gather_=unpacked_.sizeBytes()>=uint64_t{HY4_GATHER_TOKENS}*(2*HY4_KV_SLOT+8);
             if (gather_) {
                 gatherList_=backend.allocateBuffer((HY4_GATHER_TOKENS/HY4_INDEX_GROUP+kLanes)*sizeof(uint32_t),
                                                    metal::BufferStorage::Private,"hy4-kv-gather-list");
@@ -359,9 +291,21 @@ struct Target::Impl {
                                                    metal::BufferStorage::Private,"hy4-kv-gather-need");
             }
         }
-        if (laneBatch_&kLaneIndex) {
-            slot_.laneItems=allocate({uint64_t{kLaneItems}*16,true,"hy4-lane-items"});
-            s_.laneScores=allocate({uint64_t{kLaneScoreRows}*indexScoreStride(layout_)*4,false,"hy4-lane-scores"});
+        slot_.laneItems=allocate({uint64_t{kLaneItems}*16,true,"hy4-lane-items"});
+        if (layout_.slidingWindow && layout_.slidingWindow<=kWindowPrior && tileRows_>=kWindowPrior) {
+            const uint64_t heads=layout_.attentionQueryHeads;
+            const uint64_t keys=heads*kWindowRing*HY4_NOPE_DIMS*2, values=heads*kWindowRing*HY4_VALUE_DIMS*2;
+            const uint64_t rope=uint64_t{kWindowRing}*HY4_ROPE_DIMS*f32Bytes, latent=uint64_t{kWindowPrior}*HY4_LATENT*f32Bytes;
+            const uint64_t gate=uint64_t{tileRows_}*heads*HY4_VALUE_DIMS*activationBytes(), row=heads*kWindowKeys*f32Bytes;
+            const uint64_t out=s_.outputLatent.sizeBytes(), query=s_.queryLatent.sizeBytes();
+            if (unpacked_.sizeBytes()>=values && out>=outputViews+keys+rope && query>=gate+latent+64*row) {
+                window_.values=view(unpacked_,0,values);
+                window_.keys=view(s_.outputLatent,out-keys-rope,keys);
+                window_.rope=view(s_.outputLatent,out-rope,rope);
+                window_.latent=view(s_.queryLatent,query-latent,latent);
+                window_.passRows=std::min<uint64_t>(tileRows_,(query-latent-gate)/row/64*64);
+                window_.logits=view(s_.queryLatent,gate,window_.passRows*row);
+            }
         }
     // Every DSA layer's pooling weights in one buffer (the commit pools any layer's in one dispatch).
     for (uint32_t layer = 0; layer < layout_.layers; ++layer) {
@@ -380,14 +324,7 @@ struct Target::Impl {
       copy(indexer->positions, HY4_INDEX_GROUP * d);
       copy(indexer->keyNorm, d);
     }
-    // RoPE inverse frequencies, fp32 as torch computes them: 1 / theta^(2i / 64), DSA's then the sliding layers'.
-    auto *f = contents<float>(s_.frequencies);
-    for (uint32_t t = 0; t < 2; ++t) {
-      const float theta = t ? layout_.slidingTheta : layout_.rotaryTheta;
-      for (uint32_t i = 0; i < HY4_ROPE_DIMS / 2; ++i)
-        f[t * HY4_ROPE_DIMS / 2 + i] =
-            p1Arithmetic()?std::log2(theta):1.0F / std::pow(theta, static_cast<float>(2 * i) / static_cast<float>(HY4_ROPE_DIMS));
-    }
+    fillRotaryFrequencies(contents<float>(s_.frequencies), layout_.rotaryTheta, layout_.slidingTheta);
 
     }
 
@@ -400,6 +337,8 @@ struct Target::Impl {
         PrefillTiles tiles;
         // The layers this command or pass of a command runs: [firstLayer, endLayer).
         uint32_t firstLayer=0,endLayer=UINT32_MAX;
+        // Whether every row's hidden state and logits are wanted, else those of each request's last row.
+        bool all=false;
     };
   template <class Use> void forEachScratch(const Hy4FlashLayout &l, uint32_t tileRows, Use use) {
     const uint64_t r = tileRows, c = kChunkRows, hidden = l.hiddenSize, heads = l.attentionQueryHeads;
@@ -407,9 +346,14 @@ struct Target::Impl {
     const auto add = [&](MetalBuffer Scratch::*field, uint64_t bytes, const char *label, bool shared = false) {
       use(field, Placed{bytes, shared, label});
     };
+    const uint64_t maxHeads = std::max(l.attentionQueryHeads, l.sparseQueryHeads);
+    add(&Scratch::attendParts, uint64_t{splitAttentionRows_} * kAttendSplitsMax * maxHeads * HY4_LATENT * f32Bytes,
+        "hy4-attend-parts");
+    add(&Scratch::attendMaxima,uint64_t{splitAttentionRows_}*kAttendSplitsMax*maxHeads*2*f32Bytes,"attention maxima");
+
+    add(&Scratch::laneScores,uint64_t{kLaneScoreRows}*indexScoreStride(l)*4,"hy4-lane-scores");
     add(&Scratch::x, r * hidden * activationBytes(), "hy4-x");
     add(&Scratch::normed, r * hidden * activationBytes(), "hy4-normed");
-    add(&Scratch::branch, r * hidden * activationBytes(), "hy4-branch");
     add(&Scratch::queryA, r * l.queryRank * activationBytes(), "hy4-query-a");
     add(&Scratch::queryNormed, r * l.queryRank * activationBytes(), "hy4-query-normed");
     add(&Scratch::query, r * heads * HY4_QUERY_HEAD * activationBytes(), "hy4-query");
@@ -417,6 +361,7 @@ struct Target::Impl {
     add(&Scratch::latent, r * HY4_LATENT * activationBytes(), "hy4-latent");
     add(&Scratch::queryLatent, r * heads * HY4_Q_LATENT * f32Bytes, "hy4-query-latent");
     add(&Scratch::outputLatent, r * heads * HY4_LATENT * f32Bytes, "hy4-output-latent");
+    add(&Scratch::branch, r * hidden * activationBytes(), "hy4-branch");
     add(&Scratch::gate, r * heads * HY4_VALUE_DIMS * activationBytes(), "hy4-gate");
     add(&Scratch::heads, r * heads * HY4_VALUE_DIMS * activationBytes(), "hy4-heads");
     add(&Scratch::denseGateUp, r * 2 * l.intermediateSize * activationBytes(), "hy4-dense-gate-up");
@@ -429,7 +374,8 @@ struct Target::Impl {
     add(&Scratch::tokenHistoryKeys, r * HY4_STREAMS * hidden * activationBytes(), "hy4-tokenHistory-keys");
     add(&Scratch::tokenHistoryQueries, r * HY4_STREAMS * hidden * activationBytes(), "hy4-tokenHistory-queries");
     add(&Scratch::tokenHistoryValue, r * hidden * activationBytes(), "hy4-tokenHistory-value");
-    add(&Scratch::headNormed, r * hidden * activationBytes(), "hy4-head-normed");
+    const uint64_t decodeRows=std::min<uint64_t>(r,kLanes*std::max(1u,weights_.draft.block));
+    add(&Scratch::headNormed, decodeRows * hidden * activationBytes(), "hy4-head-normed");
     add(&Scratch::post, c * HY4_STREAMS * f32Bytes, "hy4-post");
     add(&Scratch::sharedOut, c * hidden * activationBytes(), "hy4-shared-out");
     add(&Scratch::chosen, c * topK * 4, "hy4-chosen", true);
@@ -447,14 +393,8 @@ struct Target::Impl {
     add(&Scratch::indexSelected, r * HY4_INDEX_LIST * 4, "hy4-index-selected");
     add(&Scratch::indexScores, uint64_t{HY4_INDEX_SCORE_ROWS} * indexScoreStride(l) * 4, "hy4-index-scores");
     add(&Scratch::indexPool, sparse * HY4_INDEX_POOL_FLOATS * f32Bytes, "hy4-index-pool", true);
-    const uint64_t maxHeads = std::max(l.attentionQueryHeads, l.sparseQueryHeads);
-    add(&Scratch::attendParts, uint64_t{splitAttentionRows_} * kAttendSplitsMax * maxHeads * HY4_LATENT * f32Bytes,
-        "hy4-attend-parts");
-    add(&Scratch::attendMaxima,uint64_t{splitAttentionRows_}*kAttendSplitsMax*maxHeads*2*f32Bytes,"attention maxima");
-
     add(&Scratch::combined,r*width*f32Bytes,"combined");
     uint64_t widest=std::max({uint64_t(l.intermediateSize),heads*HY4_VALUE_DIMS,heads*HY4_QUERY_HEAD});
-    add(&Scratch::input,r*widest*f32Bytes,"product input");
     add(&Scratch::output,r*widest*f32Bytes,"product output");
     add(&Scratch::guessIds,r*topK*4,"ahead IDs",true);
     add(&Scratch::guessScores,r*l.experts*4,"ahead logits",true);
@@ -470,21 +410,10 @@ struct Target::Impl {
     use(&Slot::lanes, Placed{tiles.slots() * uint64_t{kLanes} * sizeof(SplashLaneRows), true, "hy4-lanes"});
     use(&Slot::tokenHistoryRows, Placed{kTokenHistoryLayers * r * kTokenHistoryRow * bf16Bytes, true, "hy4-tokenHistory-rows"});
     use(&Slot::tokenHistoryMask, Placed{kTokenHistoryLayers * r * 4, true, "hy4-tokenHistory-mask"});
-    use(&Slot::embedRows, Placed{r * 24, true, "hy4-embed-rows"});
+    use(&Slot::embedRows, Placed{r * 4, true, "hy4-embed-rows"});
   }
 
-  // HY4_PREP_TIMING=1 prints where a prompt command's
-  // host preparation goes (ms): rows/positions, tokens, lanes, each
-  // TokenHistory layer's lookup. Timing only.
-  static bool prepTiming() {
-    static const bool on=[]{const char *e=std::getenv("HY4_PREP_TIMING"); return e && std::string_view(e)=="1";}();
-    return on;
-  }
-  static double prepNow() {
-    return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
-  }
   void preparePrefill(const Command &command) const {
-    const double t0=prepTiming()?prepNow():0;
     const Chunk &chunk = command.chunk;
     auto *info = contents<Hy4RowInfo>(command.slot.rows);
     auto *positions = contents<uint32_t>(command.slot.positions);
@@ -500,7 +429,10 @@ struct Target::Impl {
     for (const auto &seq:chunk.sequences) {
         if (seq.committed>seq.history.size() || seq.rows>seq.history.size()-seq.committed)
             throw std::invalid_argument("Hy4 short history");
-        std::copy_n(seq.history.begin()+seq.committed,seq.rows,tokens+seq.rowBegin);
+        const auto from=seq.history.subspan(seq.committed,seq.rows);
+        if (std::ranges::any_of(from,[&](uint32_t id){return id>=layout_.vocabularySize;}))
+            throw std::invalid_argument("invalid embedding ID");
+        std::ranges::copy(from,tokens+seq.rowBegin);
     }
     auto *lanes = contents<SplashLaneRows>(command.slot.lanes);
     for (uint32_t t = 0; t < command.tiles.count(); ++t) {
@@ -523,136 +455,45 @@ struct Target::Impl {
       std::copy(lists.pending.begin(), lists.pending.end(), items + lists.pool.size());
       std::copy(lists.batches.begin(), lists.batches.end(), items + lists.pool.size() + lists.pending.size());
     }
-    const double t1=prepTiming()?prepNow():0;
-    std::string parts;
-    // lazily (HY4_HISTORY_LAZY, with HY4_HISTORY_PREFETCH) a
-    // prompt pass stages only the TokenHistory layers it runs; a later pass
-    // of the chunk stages its own (stageHistory) from rows read ahead.
-    const bool lazy=!chunk.decode && historyLazy();
-    historyPending_=0;
-    joinHistory();
+    joinHistory(chunk.decode);
+    auto &reads=historyReads_[chunk.decode];
     std::vector<Hy4TokenHistoryTables::Job> now;
     for (uint32_t e = 0, layer = 0; layer < layout_.layers; ++layer) {
       if (!layout_.tokenHistory(layer)) continue;
-      if (lazy && (layer < command.firstLayer || layer >= command.endLayer)) {
-        historyPending_|=uint64_t{1}<<layer;
-        ++e;
-        continue;
-      }
-      if (!historyBatch()) {
-        const double a=prepTiming()?prepNow():0;
-        for (const Sequence &sequence : chunk.sequences)
-          tokenHistory_.rows(layer, weights_.layers[layer].tokenHistory->lookup, sequence.history,
-                       sequence.committed, sequence.rows,
-                       tokenHistoryRows(command.slot, e, sequence.rowBegin), tokenHistoryMask(command.slot, e, sequence.rowBegin));
-        if (prepTiming()) parts+=" history"+std::to_string(layer)+" "+std::to_string(prepNow()-a);
-      } else {
-        // HOST 1b (i): in a decode pass every TokenHistory layer after the first is read after submit; the host
-        // step before it waits for its rows (awaitHistory). (ii): the first layer's rows were read ahead (warm).
-        const bool first=layer==firstHistoryLayer();
-        auto jobs=historyJobs(command,layer,e,chunk.decode && first && historyWarm());
-        if (historyCheck()) historyChecks_[layer].push_back(historyCheckOf(command,layer,e));
-        if (chunk.decode && !first && historyFirstAhead() && historyChain()) {
-          // HY4_HISTORY_CHAIN: the later layers start once the first layer's rows are in (awaitHistory).
+      // Each TokenHistory layer after the first is read after submit. The host step before it,
+      // in a prompt chunk the one of an earlier pass, waits for its rows (awaitHistory). A prompt's rows
+      // and those of a decode's first layer are read ahead (prefetchHistory, warmHistory); the reads still in
+      // flight are finished, not repeated.
+      const bool first=layer==firstHistoryLayer();
+      auto jobs=historyJobs(command,layer,e,!chunk.decode || first);
+      if (!first && historyFirstAhead()) {
+        // The later layers start once the first layer is ready (awaitHistory).
+        const std::lock_guard lock(aheadMutex_);
+        for (auto &job:jobs) reads.later.push_back(std::move(job));
+      } else if (!first || historyFirstAhead()) {
+        for (auto &job:jobs) {
           const std::lock_guard lock(aheadMutex_);
-          for (auto &job:jobs) historyLater_.push_back(std::move(job));
-        } else if (chunk.decode && (!first || historyFirstAhead()) && historyAhead()) {
-          for (auto &job:jobs) {
-            const std::lock_guard lock(aheadMutex_);
-            historyAheadRows_[layer].push_back(tokenHistory_.rowsAsync(std::move(job)));
-          }
-        } else for (auto &job:jobs) now.push_back(std::move(job));
-      }
+          reads.rows[layer].push_back(tokenHistory_.rowsAsync(std::move(job)));
+        }
+      } else for (auto &job:jobs) now.push_back(std::move(job));
       ++e;
     }
     if (!now.empty()) tokenHistory_.rowsAll(std::move(now));
-    if (historyCheck()) runHistoryChecks(chunk.decode && historyAhead(),chunk.decode && historyFirstAhead());
-    if (prepTiming())
-      std::fprintf(stderr,"MEASURED prepare rows %u decode %d inputs_ms %.3f history_ms %.3f%s\n",chunk.rows,
-                   int(chunk.decode),t1-t0,prepNow()-t1,parts.c_str());
   }
-  // HOST 1a (HY4_HISTORY_BATCH, default on; 0 = one stage per layer and sequence in turn): a layer's rows of
-  // every sequence of the command in one stage, and the layers at once (Hy4TokenHistoryTables::rowsAll). The
-  // same rows land in the same places, so the command reads the same bytes.
-  static bool historyBatch() {
-    static const bool on=[]{const char *e=std::getenv("HY4_HISTORY_BATCH"); return !e || std::string_view(e)!="0";}();
-    return on;
-  }
-  // HOST 1b (i) (HY4_HISTORY_AHEAD, default on; 0 = off): decode passes stage the later TokenHistory layers on the
-  // tables' threads during the pass; the host step before each such layer waits for its rows.
-  static bool historyAhead() {
-    static const bool on=[]{const char *e=std::getenv("HY4_HISTORY_AHEAD"); return historyBatch() && (!e || std::string_view(e)!="0");}();
-    return on;
-  }
-  // HY4_HISTORY_FIRST, default on; 0 = off: in a decode pass the first TokenHistory layer's rows are staged
-  // after submit too, like the later layers (HY4_HISTORY_AHEAD): the host step of the layer before it (or one of
-  // its own after a dense layer) waits for them, so the GPU runs the layers before it meanwhile. Same rows, same
-  // places. Needs the first TokenHistory layer to be past layer 0.
+  // Stage the first TokenHistory layer after submit when an earlier layer can overlap it.
+  // The preceding layer's host step waits for the rows. After a dense layer the history layer waits itself.
   bool historyFirstAhead() const {
-    static const bool on=[]{const char *e=std::getenv("HY4_HISTORY_FIRST"); return !e || std::string_view(e)!="0";}();
-    return on && historyAhead() && firstHistoryLayer()>0 && firstHistoryLayer()<layout_.layers;
+    return firstHistoryLayer()>0 && firstHistoryLayer()<layout_.layers;
   }
-  // HY4_HISTORY_CHAIN, default on, 0 = off; only with HY4_HISTORY_FIRST: the first TokenHistory layer's
-  // decode rows are read alone, the later layers' reads start once they are in, so the first layer has the SSD
-  // readers to itself. Same rows, same places.
-  static bool historyChain() {
-    static const bool on=[]{const char *e=std::getenv("HY4_HISTORY_CHAIN"); return !e || std::string_view(e)!="0";}();
-    return on;
-  }
-  // HOST 1b (ii) (HY4_HISTORY_WARM, default on; 0 = off): the first TokenHistory layer's decode rows are read
-  // while the drafters run (warmHistory); the stage before submit finishes those reads.
-  static bool historyWarm() {
-    static const bool on=[]{const char *e=std::getenv("HY4_HISTORY_WARM"); return historyBatch() && (!e || std::string_view(e)!="0");}();
-    return on;
-  }
-  // HOST (HY4_HISTORY_CHECK=1, a check, not for timed runs): once a layer's rows are in place, each sequence's
-  // rows are staged again the old way (one stage a sequence) into scratch and compared byte by byte.
-  static bool historyCheck() {
-    static const bool on=[]{const char *e=std::getenv("HY4_HISTORY_CHECK"); return e && std::string_view(e)=="1";}();
-    return on;
-  }
-  struct HistoryCheck final {
-    uint32_t layer;
-    std::vector<std::vector<uint32_t>> histories;
-    std::vector<uint32_t> committed, rows;
-    std::vector<uint16_t *> to;
-    std::vector<uint32_t *> mask;
+  // The rows a command stages while it runs, by layer, and those whose reads start once the first layer's are in.
+  // A prompt chunk's [0] and a decode pass's [1] rows go to buffers of their own, as decode passes may run between
+  // the passes of a chunk.
+  struct HistoryReads final {
+    std::vector<Hy4TokenHistoryTables::Job> later;
+    std::array<std::vector<std::shared_ptr<Hy4TokenHistoryTables::Pending>>,64> rows;
   };
-  HistoryCheck historyCheckOf(const Command &command,uint32_t layer,uint32_t e) const {
-    HistoryCheck c{layer,{},{},{},{},{}};
-    for (const Sequence &sequence : command.chunk.sequences) {
-      c.histories.emplace_back(sequence.history.begin(),sequence.history.end());
-      c.committed.push_back(sequence.committed);
-      c.rows.push_back(sequence.rows);
-      c.to.push_back(tokenHistoryRows(command.slot,e,sequence.rowBegin));
-      c.mask.push_back(tokenHistoryMask(command.slot,e,sequence.rowBegin));
-    }
-    return c;
-  }
-  void runHistoryCheck(const HistoryCheck &c) const {
-    uint64_t rows=0,differ=0;
-    for (size_t i=0;i<c.histories.size();++i) {
-      std::vector<uint16_t> want(uint64_t{c.rows[i]}*kTokenHistoryRow);
-      std::vector<uint32_t> wantMask(c.rows[i]);
-      tokenHistory_.rows(c.layer,weights_.layers[c.layer].tokenHistory->lookup,c.histories[i],c.committed[i],c.rows[i],
-                         want.data(),wantMask.data());
-      rows+=c.rows[i];
-      for (uint32_t r=0;r<c.rows[i];++r)
-        differ+=std::memcmp(want.data()+uint64_t{r}*kTokenHistoryRow,c.to[i]+uint64_t{r}*kTokenHistoryRow,
-                            kTokenHistoryRow*sizeof(uint16_t))!=0 || wantMask[r]!=c.mask[i][r];
-    }
-    std::fprintf(stderr,"MEASURED history_check layer %u rows %llu differ %llu\n",c.layer,
-                 (unsigned long long)rows,(unsigned long long)differ);
-  }
-  mutable std::array<std::vector<HistoryCheck>,64> historyChecks_;
-  // The checks of the layers whose rows are in place (with `ahead`, all but the first layer wait for awaitHistory).
-  void runHistoryChecks(bool ahead,bool firstAhead=false) const {
-    for (uint32_t layer=0;layer<layout_.layers;++layer) {
-      if (ahead && (layer!=firstHistoryLayer() || firstAhead)) continue;
-      for (auto &c:historyChecks_[layer]) runHistoryCheck(c);
-      historyChecks_[layer].clear();
-    }
-  }
+  mutable std::array<HistoryReads,2> historyReads_;
+  mutable std::mutex aheadMutex_; // later and rows
   uint32_t firstHistoryLayer() const {
     for (uint32_t layer=0;layer<layout_.layers;++layer) if (layout_.tokenHistory(layer)) return layer;
     return UINT32_MAX;
@@ -677,87 +518,45 @@ struct Target::Impl {
     for (auto &j:jobs) out.push_back(std::move(j.job));
     return out;
   }
-  // HOST 1b (i): the host step before `layer` (in the layer before it) waits for its rows, as for an expert miss.
-  void awaitHistory(uint32_t layer) const {
+  // The preceding layer waits for these rows in its host step, just as it waits for missing experts.
+  void awaitHistory(uint32_t layer,bool decode) const {
+    auto &reads=historyReads_[decode];
     std::vector<std::shared_ptr<Hy4TokenHistoryTables::Pending>> pending;
     {
       const std::lock_guard lock(aheadMutex_);
-      pending.swap(historyAheadRows_[layer]);
+      pending.swap(reads.rows[layer]);
     }
     if (!pending.empty()) {
-      const double a=prepTiming()?prepNow():0;
       for (auto &p:pending) p->wait();
-      if (prepTiming())
-        std::fprintf(stderr,"MEASURED history_wait layer %u ms %.3f\n",layer,prepNow()-a);
     }
-    // HY4_HISTORY_CHAIN: the first layer's rows are in; the later layers' reads start now, each awaited
+    // The first layer is ready. Start the later reads, each awaited
     // by its own host step as before.
     if (layer==firstHistoryLayer()) {
       const std::lock_guard lock(aheadMutex_);
-      for (auto &job:historyLater_) {
+      for (auto &job:reads.later) {
         const uint32_t later=job.layer;
-        historyAheadRows_[later].push_back(tokenHistory_.rowsAsync(std::move(job)));
+        reads.rows[later].push_back(tokenHistory_.rowsAsync(std::move(job)));
       }
-      historyLater_.clear();
-    }
-    if (pending.empty()) return;
-    if (historyCheck()) {
-      for (auto &c:historyChecks_[layer]) runHistoryCheck(c);
-      historyChecks_[layer].clear();
+      reads.later.clear();
     }
   }
   // Every read started ahead ends before new rows are staged (a command given up before its host step).
-  void joinHistory() const {
+  void joinHistory(bool decode) const {
+    auto &reads=historyReads_[decode];
     {
       // Reads never started (a command given up before its first TokenHistory layer): not needed any more.
       const std::lock_guard lock(aheadMutex_);
-      historyLater_.clear();
+      reads.later.clear();
     }
     for (uint32_t layer=0;layer<layout_.layers;++layer) {
       std::vector<std::shared_ptr<Hy4TokenHistoryTables::Pending>> pending;
       {
         const std::lock_guard lock(aheadMutex_);
-        pending.swap(historyAheadRows_[layer]);
+        pending.swap(reads.rows[layer]);
       }
       for (auto &p:pending) try { p->wait(); } catch (...) {}
     }
   }
-  mutable std::mutex aheadMutex_;
-  mutable std::vector<Hy4TokenHistoryTables::Job> historyLater_;
-  mutable std::array<std::vector<std::shared_ptr<Hy4TokenHistoryTables::Pending>>,64> historyAheadRows_;
-  static bool historyLazy() {
-    static const bool on=[]{const char *e=std::getenv("HY4_HISTORY_LAZY");
-      return Hy4TokenHistoryTables::prefetching() && (!e || std::string_view(e)!="0");}();
-    return on;
-  }
-  // a later pass of a prompt chunk stages the TokenHistory
-  // layers it runs that the chunk's first pass left (preparePrefill, lazy).
-  void stageHistory(const Command &command) const {
-    if (!historyPending_) return;
-    const Chunk &chunk = command.chunk;
-    const double t0=prepTiming()?prepNow():0;
-    std::vector<Hy4TokenHistoryTables::Job> now;
-    for (uint32_t e = 0, layer = 0; layer < layout_.layers; ++layer) {
-      if (!layout_.tokenHistory(layer)) continue;
-      if ((historyPending_>>layer&1) && layer >= command.firstLayer && layer < command.endLayer) {
-        if (historyBatch() && historyCheck()) historyChecks_[layer].push_back(historyCheckOf(command,layer,e));
-        if (historyBatch()) for (auto &job:historyJobs(command,layer,e,false)) now.push_back(std::move(job));
-        else for (const Sequence &sequence : chunk.sequences)
-          tokenHistory_.rows(layer, weights_.layers[layer].tokenHistory->lookup, sequence.history,
-                       sequence.committed, sequence.rows,
-                       tokenHistoryRows(command.slot, e, sequence.rowBegin), tokenHistoryMask(command.slot, e, sequence.rowBegin));
-        historyPending_&=~(uint64_t{1}<<layer);
-      }
-      ++e;
-    }
-    if (!now.empty()) tokenHistory_.rowsAll(std::move(now));
-    if (historyCheck()) runHistoryChecks(false);
-    if (prepTiming())
-      std::fprintf(stderr,"MEASURED prepare later rows %u layers %u-%u history_ms %.3f\n",chunk.rows,
-                   command.firstLayer,command.endLayer,prepNow()-t0);
-  }
-  mutable uint64_t historyPending_=0;
-
   [[nodiscard]] uint16_t *tokenHistoryRows(const Slot &slot, uint32_t e, uint32_t row) const {
     return contents<uint16_t>(slot.tokenHistoryRows) + (uint64_t{e} * slot.capacity + row) * kTokenHistoryRow;
   }
@@ -788,19 +587,15 @@ struct Target::Impl {
 
     if (w.encoded) {
       if (w.bias) throw std::invalid_argument("bias on packed weight");
-      MetalBuffer input=x;
-      bool bf=std::strcmp(in,"bf16")==0;
-      bool direct=bf && (!xStride || xStride==w.inputs) && products_.directInput(*w.encoded,rows);
-      if (bf && !direct) {
-        graph.add("f4s_widen",{x,s_.input},std::array<uint32_t,2>{w.inputs,xStride?xStride:w.inputs},
-                  {ceilDiv(w.inputs,kThreads),rows,1});
-        input=s_.input;
-      }
       bool narrow=std::strcmp(out,"bf16")==0;
       bool strided=yColumn || (yStride && yStride!=w.outputs);
-      products_.linear(graph,*w.encoded,input,narrow || strided?s_.output:y,rows,direct);
-      if (narrow || strided)
-        graph.add(narrow?"f4s_narrow":"f4s_scatter",{s_.output,y},std::array<uint32_t,4>{w.outputs,yStride?yStride:w.outputs,yColumn,0},
+      // Write the gate and up products straight into their halves of each
+      // activation row. The split sums are still tightly packed.
+      const bool copy=narrow || (strided && (rows>32 || w.encoded->matrix->scaleGroup));
+      auto dst=copy?s_.output:yColumn?view(y,4ull*yColumn):y;
+      products_.linear(graph,*w.encoded,x,dst,rows,copy?0:yStride);
+      if (copy)
+        graph.add(narrow?"hy4_narrow":"hy4_scatter",{s_.output,y},std::array<uint32_t,4>{w.outputs,yStride?yStride:w.outputs,yColumn,0},
                   {ceilDiv(w.outputs,kThreads),rows,1});
       return;
     }
@@ -812,9 +607,9 @@ struct Target::Impl {
                             yColumn,
                             w.scaleOffset,
                             w.bias ? 1u : 0u};
-    if (p1Arithmetic() && w.inputs%128==0 && w.outputs%4==0 &&
+    if (w.inputs%128==0 && w.outputs%4==0 &&
         std::strcmp(in,"f32")==0 && std::strcmp(out,"f32")==0) {
-      if (wideLinear_ && rows%projectionTile_==0 && w.outputs%projectionTile_==0) {
+      if (rows%projectionTile_==0 && w.outputs%projectionTile_==0) {
         graph.add("p1_linear64",{w.weights,x,y,w.bias?w.bias:w.weights},p,
                   {w.outputs/projectionTile_,rows/projectionTile_,1},{128,1,1});
         return;
@@ -837,8 +632,7 @@ struct Target::Impl {
     };
     if (rows <= 8 && w.inputs % perPass == 0 && aligned(w.weights) && aligned(x) &&
         (xStride ? xStride : w.inputs) % 8 == 0) {
-      const char *pass = rows == 1 ? "hy4_linear_dec1_" : rows <= 4 ? "hy4_linear_dec4_" : "hy4_linear_dec8_";
-      if (fullPrecision()) pass="hy4_linear_dec8_";
+      const char *pass="hy4_linear_dec8_";
       graph.add(std::string(pass) + "bf16w" + "_" + in + "_" + out,
                 {w.weights, x, y, w.bias ? w.bias : w.weights}, p, {ceilDiv(w.outputs, 32), 1, 1});
       return;
@@ -850,56 +644,31 @@ struct Target::Impl {
   void norm(CommandGraph &graph, const MetalBuffer &x, const MetalBuffer &y, const MetalBuffer &weight,
             uint32_t rows, uint32_t width, float eps, uint32_t xStride = 0, uint32_t yStride = 0,
             uint32_t groups = 1, uint32_t weightStride = 0, const char *types = nullptr) const {
-    if (!types) types=fullPrecision()?"f32_f32":"bf16_bf16";
+    if (!types) types="f32_f32";
     const Hy4NormParams p{rows, width, xStride ? xStride : width * groups, yStride ? yStride : width * groups,
                           eps, weight ? 1u : 0u, groups, weightStride};
-    if (p1Arithmetic()) {
-      if (width>4096) throw std::invalid_argument("P1i RMS width");
-      graph.add(std::string("p1_rms_")+types,{x,y,weight?weight:x},p,
-                {rows,groups,1},{32*ceilDiv(width,128),1,1});
-      return;
-    }
-    graph.add(std::string("hy4_norm_") + types, {x, y, weight ? weight : x}, p, {rows, groups, 1});
-  }
-
-  void hyperPre(CommandGraph &graph, const Hy4HyperWeights &w, uint32_t mixes, const Tile &tile,
-                const MetalBuffer &x, const MetalBuffer &streamRows = {}, const MetalBuffer &postRows = {}) const {
-    const Hy4HyperParams p{tile.rows, mixes, layout_.normEps, layout_.hyperEps, layout_.hyperPostMagnitude, 0, 0, 0};
-    const MetalBuffer streams = streamRows ? streamRows : current_;
-    if (tile.rows <= 8) {
-      // The guess's own partials (it runs beside the load, maybe while the layer's mixes are in use).
-      const MetalBuffer &mixPartials = postRows ? s_.guessMix : s_.mixPartials;
-      graph.add("hy4_hyper_mix", {streams, w.fn, mixPartials}, p, {kMixSlices, tile.rows, 1});
-      graph.add("hy4_hyper_apply", {streams, w.base, w.scale, x, postRows ? postRows : post(tile), mixPartials}, p,
-                {tile.rows, 1, 1});
-      return;
-    }
-    graph.add("hy4_hyper_pre", {streams, w.fn, w.base, w.scale, x, postRows ? postRows : post(tile)}, p, {tile.rows, 1, 1});
+    if (width>4096) throw std::invalid_argument("P1i RMS width");
+    graph.add(std::string("p1_rms_")+types,{x,y,weight?weight:x},p,
+              {rows,groups,1},{32*ceilDiv(width,128),1,1});
   }
 
   void mixNorm(CommandGraph &graph, const Hy4HyperWeights &w, uint32_t mixes, const Tile &tile,
-               const MetalBuffer &weight, const MetalBuffer &x, const MetalBuffer &out, bool guess=false) const {
+               const MetalBuffer &weight, const MetalBuffer &out, bool guess=false) const {
     auto streams=current_;
     auto dest=guess?s_.guessPost:post(tile);
-    if (p1Arithmetic()) {
-      const Hy4HyperParams p{tile.rows,mixes,layout_.normEps,layout_.hyperEps,layout_.hyperPostMagnitude,0,0,0};
-      // Small batches leave a single threadgroup waiting for all
-      // streams. Keep the parallel mix at one to three rows.
-      if (((tile.rows>=4 && tile.rows<=16) || (tile.rows==512 && sharedMixFrom_)) && mixes==2*HY4_STREAMS && mixThreads()==1024) {
-        graph.add("p1_streams",{streams,w.fn,w.base,w.scale,weight,out,dest},p,{tile.rows,1,1},{1024,1,1});
-        return;
-      }
-      auto sums=guess?s_.guessMix:s_.mixPartials;
-      if (sharedMixFrom_ && tile.rows>=sharedMixFrom_ && mixes==2*HY4_STREAMS && mixThreads()==1024)
-        graph.add("p1_mix_rows",{streams,w.fn,sums},p,{tile.rows,1,1},{mixThreads(),1,1});
-      else
-        graph.add("p1_mix",{streams,w.fn,sums},p,{mixes,tile.rows,1},{mixThreads(),1,1});
-      graph.add("p1_collapse",{streams,sums,w.base,w.scale,weight,out,dest},p,{tile.rows,1,1},{mixThreads(),1,1});
-    } else {
-      if (guess) hyperPre(graph,w,mixes,tile,x,streams,dest);
-      else hyperPre(graph,w,mixes,tile,x);
-      norm(graph,x,out,weight,tile.rows,layout_.hiddenSize,layout_.normEps);
+    const Hy4HyperParams p{tile.rows,mixes,layout_.normEps,layout_.hyperEps,layout_.hyperPostMagnitude,0,0,0};
+    // Small batches leave a single threadgroup waiting for all
+    // streams. Keep the parallel mix at one to three rows.
+    if (((tile.rows>=4 && tile.rows<=16) || (tile.rows==512 && sharedMixFrom_)) && mixes==2*HY4_STREAMS) {
+      graph.add("p1_streams",{streams,w.fn,w.base,w.scale,weight,out,dest},p,{tile.rows,1,1},{1024,1,1});
+      return;
     }
+    auto sums=guess?s_.guessMix:s_.mixPartials;
+    if (sharedMixFrom_ && tile.rows>=sharedMixFrom_ && mixes==2*HY4_STREAMS)
+      graph.add("p1_mix_rows",{streams,w.fn,sums},p,{tile.rows,1,1},{1024,1,1});
+    else
+      graph.add("p1_mix",{streams,w.fn,sums},p,{mixes,tile.rows,1},{1024,1,1});
+    graph.add("p1_collapse",{streams,sums,w.base,w.scale,weight,out,dest},p,{tile.rows,1,1},{1024,1,1});
   }
 
   void hyperPost(CommandGraph &graph, const MetalBuffer &streamRows, const MetalBuffer &f, const Tile &tile) const {
@@ -909,9 +678,9 @@ struct Target::Impl {
   }
 
   void rope(CommandGraph &graph, const MetalBuffer &positions, const MetalBuffer &x, uint32_t rows, uint32_t heads,
-            uint32_t rowStride, uint32_t headStride, uint32_t offset, bool sparse, bool index=false) const {
+            uint32_t rowStride, uint32_t headStride, uint32_t offset, bool sparse) const {
     const Hy4RopeParams p{rows, heads, rowStride, headStride, offset, 0.0F, 0, 0};
-    graph.add(index?"hy4_rope":"hy4_rope_act", {x, positions, view(s_.frequencies, sparse ? 0 : HY4_ROPE_DIMS / 2 * f32Bytes)}, p,
+    graph.add("hy4_rope", {x, positions, view(s_.frequencies, sparse ? 0 : HY4_ROPE_DIMS / 2 * f32Bytes)}, p,
               {1, heads, rows}, {HY4_ROPE_DIMS / 2, 1, 1});
   }
 
@@ -940,26 +709,13 @@ struct Target::Impl {
 
   // The target consumes a post-normalized branch exactly once, as a
   // residual update. DFly instead needs the materialized normalized row.
-  void finishBranch(CommandGraph &graph, [[maybe_unused]] const Command &command, const Tile &tile,
-                    [[maybe_unused]] uint32_t layer, [[maybe_unused]] const char *site,
+  void finishBranch(CommandGraph &graph, const Tile &tile,
                     const MetalBuffer &weight, bool routed=false) {
     const uint32_t rows=tile.rows, hidden=layout_.hiddenSize;
     const auto shared=routed ? rowsOf(s_.sharedOut,tile.first,hidden) : s_.x;
-#if !defined(HY4_TAP) && !defined(HY4_COMPARE_ROWS)
-    if (p1Arithmetic()) {
-      const Hy4ResidualParams p{layout_.normEps,routed?1u:0u};
-      graph.add("p1_residual",{routed?s_.routed:s_.x,shared,weight,post(tile),current_},p,
-                {rows,1,1},{HY4_HIDDEN/4,1,1});
-      return;
-    }
-#endif
-    if (routed) {
-      const Hy4AddParams p{rows,hidden,0,0};
-      graph.add("hy4_add",{s_.routed,shared,s_.x},p,{ceilDiv(hidden/4,kThreads),rows,1});
-    }
-    norm(graph,s_.x,s_.branch,weight,rows,hidden,layout_.normEps);
-    HY4_CHECK(site,s_.branch,hidden);
-    hyperPost(graph,current_,s_.branch,tile);
+    const Hy4ResidualParams p{layout_.normEps,routed?1u:0u};
+    graph.add("p1_residual",{routed?s_.routed:s_.x,shared,weight,post(tile),current_},p,
+              {rows,1,1},{HY4_HIDDEN/4,1,1});
   }
 
   void addTokenHistory(CommandGraph &graph, const Command &command, const Tile &tile, const Hy4TokenHistoryWeights &e,
@@ -973,7 +729,7 @@ struct Target::Impl {
         view(slot.tokenHistoryRows, (uint64_t{index} * slot.capacity + tile.first) * kTokenHistoryRow * bf16Bytes);
     const MetalBuffer mask = view(slot.tokenHistoryMask, (uint64_t{index} * slot.capacity + tile.first) * 4);
     norm(graph, rowsIn, s_.tokenHistoryEmbedding, e.headNorms, rows, HY4_TOKEN_HISTORY_DIM, eps, kTokenHistoryRow, kTokenHistoryRow,
-         HY4_TOKEN_HISTORY_HEADS, HY4_TOKEN_HISTORY_DIM,fullPrecision()?"bf16_f32":"bf16_bf16");
+         HY4_TOKEN_HISTORY_HEADS, HY4_TOKEN_HISTORY_DIM,"bf16_f32");
     for (uint32_t i = 0; i < HY4_STREAMS; ++i) {
       linear(graph, e.keys[i], s_.tokenHistoryEmbedding, s_.tokenHistoryKeys, rows, act, act, kTokenHistoryRow,
              HY4_STREAMS * hidden, i * hidden);
@@ -983,33 +739,19 @@ struct Target::Impl {
            view(e.queryNorms, i * hidden * f32Bytes), rows, hidden, eps, HY4_STREAMS * hidden, HY4_STREAMS * hidden);
     }
     linear(graph, e.value, s_.tokenHistoryEmbedding, s_.tokenHistoryValue, rows, act, act, kTokenHistoryRow);
-    if (p1Arithmetic()) {
-      graph.add("p1_tokenHistory",{current_,s_.tokenHistoryKeys,s_.tokenHistoryQueries,s_.tokenHistoryValue,e.perHcScales,mask,e.preGamma},
-                eps,{rows,HY4_STREAMS,1},{hidden/4,1,1});
-      return;
-    }
-    norm(graph, s_.tokenHistoryValue, s_.tokenHistoryValue, e.preGamma, rows, hidden, eps);
-    HY4_CHECK("embedding",s_.tokenHistoryEmbedding,kTokenHistoryRow);
-    HY4_CHECK("keys",s_.tokenHistoryKeys,hidden*HY4_STREAMS);
-    HY4_CHECK("queries",s_.tokenHistoryQueries,hidden*HY4_STREAMS);
-    HY4_CHECK("value",s_.tokenHistoryValue,hidden);
-    const Hy4TokenHistoryParams p{rows, 0, 0, 0};
-    graph.add("hy4_tokenHistory_update",
-              {current_, s_.tokenHistoryKeys, s_.tokenHistoryQueries, s_.tokenHistoryValue, e.perHcScales, mask}, p, {rows, 1, 1});
+    graph.add("p1_tokenHistory",{current_,s_.tokenHistoryKeys,s_.tokenHistoryQueries,s_.tokenHistoryValue,e.perHcScales,mask,e.preGamma},
+              eps,{rows,HY4_STREAMS,1},{hidden/4,1,1});
   }
 
-  // HY4_INDEX_NARROW=16: the indexer's small bf16 products (token key, query, head weights) on the p1 index
-  // kernels up to that many rows instead of the generic hy4_linear (9-16 rows); default 16 (8 restores the old path).
+  // The small BF16 index projections have specialized kernels through 16 rows.
   static uint32_t indexNarrowRows() {
-    static const uint32_t n=[]{const auto *e=std::getenv("HY4_INDEX_NARROW");
-      const uint32_t v=e&&*e?uint32_t(std::strtoul(e,nullptr,10)):16u; return std::clamp(v,1u,16u);}();
-    return n;
+    return 16;
   }
   uint32_t shortAttentionLimit() const {
-    return wideLinear_ ? 2*(shortKeyLimit+1)-1 : shortKeyLimit;
+    return 2*(shortKeyLimit+1)-1;
   }
 
-  // K and V use opposite orientations of the same SPEC1 tiles. Each
+  // K and V use opposite orientations of the same trellis tiles. Each
   // group must have live input for every lane of its row specialization.
   static void directKV(CommandGraph &graph,const Projection &projection,uint32_t rows,
                        uint32_t heads,bool value,const MetalBuffer &x,const MetalBuffer &gate,
@@ -1020,15 +762,12 @@ struct Target::Impl {
     graph.add(std::string(value?"trunk/t_kvb_value_":"trunk/t_kvb_key_")+std::to_string(batch),
               {projection.tiles,projection.suh,projection.svh,x,gate,out},
               std::array<uint32_t,1>{heads},{value?3u:4u,heads,rows/batch},{256,1,1});
-    graph.specialize(std::array<uint32_t,4>{a.rateCode(),a.mult,a.mask,a.blockOut});
+    graph.specialize(a.constants());
   }
 
-  // HY4_DRAFT_LANES, default on; =0 restores one dispatch a lane: a batched draft's KV writes and int8 attention take the lane-batched
-  // dispatches (one a layer over all lanes' rows) instead of one a lane; per row the same kernel and arithmetic.
-  static bool draftLanes() { return draftLanesForm; }
-  // Whether a stage of this command runs lane-batched (HY4_LANE_BATCH): a decode pass of several requests in one tile.
-  bool laneBatched(const Command &command, uint32_t stage) const {
-    return (laneBatch_ & stage) && command.chunk.decode && command.chunk.sequences.size() >= 2 &&
+  // Whether a stage of this command runs lane-batched: a decode pass of several requests in one tile.
+  bool laneBatched(const Command &command) const {
+    return command.chunk.decode && command.chunk.sequences.size() >= 2 &&
            command.chunk.sequences.size() <= kLanes && command.tiles.count() == 1;
   }
   // A per-lane buffer of every sequence, lane 0's in the slots past them (Splash ops::laneBindings), each through
@@ -1044,95 +783,130 @@ struct Target::Impl {
                           size_t from = 0) {
     buffers.insert(buffers.end(), tables.begin() + from, tables.end());
   }
-  // HY4_LANE_TABLE=1: the per-lane buffers of one or two lane tables as the last dispatch's address table
-  // ([kLanes] of the first, then [kLanes] of the second), padded as laneTables pads; `writes` when it writes any.
-  static void laneAddresses(CommandGraph &graph, const std::array<MetalBuffer, kLanes> &first,
-                            const std::array<MetalBuffer, kLanes> *second = nullptr, bool writes = false) {
-    auto list = std::make_shared<std::vector<MetalBuffer>>(first.begin(), first.end());
-    if (second) list->insert(list->end(), second->begin(), second->end());
-    graph.addresses(std::move(list), writes);
-  }
   // the same products for up to 32 rows a dispatch on the packed tiles, one read of them (hy4cd_trunk.metal
   // kvb_mma). Rows past the live count are neither read nor written.
   static void mmaKV(CommandGraph &graph,const Projection &projection,uint32_t rows,
                     uint32_t heads,bool value,const MetalBuffer &x,const MetalBuffer &gate,
-                    const MetalBuffer &out,uint32_t frag) {
+                    const MetalBuffer &out) {
     const auto &a=*projection.matrix;
     const uint32_t height=metal::WeightPolicy::kvbHeight(rows);
-    const char *family=frag && height<=16 ? "trunk/t_kvb_mmd" : "trunk/t_kvb_mma";  // HY4_KVB_FRAG
+    const char *family=height<=16 ? "trunk/t_kvb_mmd" : "trunk/t_kvb_mma";
     graph.add(std::string(family)+(value?"_value_":"_key_")+std::to_string(height),
               {projection.tiles,projection.suh,projection.svh,x,gate,out},
               std::array<uint32_t,2>{heads,rows},{value?3u:4u,heads,(rows+height-1)/height},{256,1,1});
-    graph.specialize(std::array<uint32_t,4>{a.rateCode(),a.mult,a.mask,a.blockOut});
+    graph.specialize(a.constants());
   }
-  bool kvbMma(const Command &command,const Projection *encoded,uint32_t rows) const {
-    return command.chunk.decode && encoded && kvbRows_ && rows>=kvbRows_;
-  }
-  // the measured kv_b code of a decode pass of `rows` rows (1 packed t_kvb_R, 2 t_kvb_mma / mmd tiles,
-  // 3 the bf16 kernels), 0 where none applies (the rule then decides).
-  static int16_t kvbCode(bool decode,const Hy4Projection &kvB,uint32_t rows) {
-    if (!decode || !kvB.encoded) return 0;
+  // The packed vector products have exact row specializations. Matrix
+  // products handle the other decode widths, including old table choice 3.
+  int16_t kvbCode(bool decode,uint32_t rows) const {
+    if (!decode && rows>32) return 0;
     const int16_t v=metal::KernelTable::instance().choice(metal::KernelTable::kvbKey(),rows);
-    if (v==1 && !metal::WeightPolicy::packedKV(rows)) return 0;
-    if (v==3 && !kvB.weights) return 0;
-    return v>=1 && v<=3 ? v : int16_t(0);
+    if (!metal::WeightPolicy::packedKV(rows) || v==2 || v==3) return 2;
+    return v==1 || rows<metal::WeightPolicy::kvbRows ? 1 : 2;
+  }
+  void unpackKV(CommandGraph &graph,const Hy4Projection &kv) const {
+    const auto &p=*kv.encoded;
+    graph.add("trunk/t_kvb_unpack",{p.tiles,p.suh,p.svh,kvPanel_},
+              std::array<uint32_t,1>{kv.outputs},{kv.outputs/128,HY4_LATENT/16,1},{256,1,1});
+    graph.specialize(p.matrix->constants());
   }
   // The kv_b key product (absorb) of a layer's attention, as a pass encodes it.
   void kvbKeyProduct(CommandGraph &graph,bool decode,const Hy4AttentionWeights &a,uint32_t rows,
                      uint32_t heads,uint32_t queryWidth,bool edge) const {
       const Hy4AbsorbParams p{rows, heads, queryWidth, a.kvB.scaleOffset};
-      uint32_t r=rows%absorbRows_ ? 1:absorbRows_;
-      const int16_t code=kvbCode(decode,a.kvB,rows);
-      if ((!code && decode && a.kvB.encoded && kvbRows_ && rows>=kvbRows_) || code==2)
-        mmaKV(graph,*a.kvB.encoded,rows,heads,false,s_.query,s_.query,s_.queryLatent,kvbFrag_);
-      else if (code!=3 && decode && a.kvB.encoded && metal::WeightPolicy::packedKV(rows))
+      const int16_t code=kvbCode(decode,rows);
+      if (code==2)
+        mmaKV(graph,*a.kvB.encoded,rows,heads,false,s_.query,s_.query,s_.queryLatent);
+      else if (code==1)
         directKV(graph,*a.kvB.encoded,rows,heads,false,s_.query,s_.query,s_.queryLatent);
       else if (projectionTile_ && rows%projectionTile_==0)
-        graph.add("p1_absorb64",{s_.query,a.kvB.weights,s_.queryLatent},p,
+        graph.add("p1_absorb64",{s_.query,kvPanel_,s_.queryLatent},p,
                   {HY4_LATENT/64,rows/projectionTile_,heads},{128,1,1});
       else if (edge)
-        graph.add("p1_absorb_edge",{s_.query,a.kvB.weights,s_.queryLatent},p,
+        graph.add("p1_absorb_edge",{s_.query,kvPanel_,s_.queryLatent},p,
                   {HY4_LATENT/32,ceilDiv(rows,16),heads},{32,1,1});
       else if (const auto batch=projection_.batch(projection_.padded(rows,tileRows_,false),false)) {
         graph.add(batch==8 ? "p1_absorb_r8" : batch==6 ? "p1_absorb_r6" : "p1_absorb_r4",
-                  {s_.query,a.kvB.weights,s_.queryLatent},p,
+                  {s_.query,kvPanel_,s_.queryLatent},p,
                   {HY4_LATENT/(batch==4 ? 64u : 32u),heads,projection_.padded(rows,tileRows_,false)/batch},{128,1,1});
-      } else if (p1Arithmetic())
-        graph.add(r==1?"p1_absorb":"p1_absorb8",{s_.query,a.kvB.weights,s_.queryLatent},p,
-                  {HY4_LATENT/64,heads,rows/r},{128,1,1});
-      else graph.add(r==1?"hy4_mla_absorb":"hy4_mla_absorb8",
-                {s_.query, a.kvB.weights, s_.queryLatent}, p, {rows/r, heads, 1});
+      } else
+        graph.add("p1_absorb",{s_.query,kvPanel_,s_.queryLatent},p,
+                  {HY4_LATENT/64,heads,rows},{128,1,1});
   }
   // The kv_b value product (expand) of a layer's attention, as a pass encodes it.
   void kvbValueProduct(CommandGraph &graph,bool decode,const Hy4AttentionWeights &a,uint32_t rows,
                        uint32_t heads,bool edge) const {
       const Hy4ExpandParams p{rows, heads, heads * HY4_VALUE_DIMS, a.kvB.scaleOffset};
-      uint32_t r=rows%expandRows_ ? 1:expandRows_;
-      const int16_t code=kvbCode(decode,a.kvB,rows);
-      if ((!code && decode && a.kvB.encoded && kvbRows_ && rows>=kvbRows_) || code==2)
-        mmaKV(graph,*a.kvB.encoded,rows,heads,true,s_.outputLatent,s_.gate,s_.heads,kvbFrag_);
-      else if (code!=3 && decode && a.kvB.encoded && metal::WeightPolicy::packedKV(rows))
+      const int16_t code=kvbCode(decode,rows);
+      if (code==2)
+        mmaKV(graph,*a.kvB.encoded,rows,heads,true,s_.outputLatent,s_.gate,s_.heads);
+      else if (code==1)
         directKV(graph,*a.kvB.encoded,rows,heads,true,s_.outputLatent,s_.gate,s_.heads);
       else if (projectionTile_ && rows%projectionTile_==0)
-        graph.add("p1_expand64",{s_.outputLatent,a.kvB.weights,s_.gate,s_.heads},p,
+        graph.add("p1_expand64",{s_.outputLatent,kvPanel_,s_.gate,s_.heads},p,
                   {HY4_VALUE_DIMS/64,rows/projectionTile_,heads},{128,1,1});
       else if (edge)
-        graph.add("p1_expand_edge",{s_.outputLatent,a.kvB.weights,s_.gate,s_.heads},p,
+        graph.add("p1_expand_edge",{s_.outputLatent,kvPanel_,s_.gate,s_.heads},p,
                   {HY4_VALUE_DIMS/32,ceilDiv(rows,16),heads},{32,1,1});
       else if (const auto batch=projection_.batch(projection_.padded(rows,tileRows_,true),true)) {
         graph.add(batch==4 ? "p1_expand_r4" : "p1_expand_r2",
-                  {s_.outputLatent,a.kvB.weights,s_.gate,s_.heads},p,
+                  {s_.outputLatent,kvPanel_,s_.gate,s_.heads},p,
                   {HY4_VALUE_DIMS/16,heads,projection_.padded(rows,tileRows_,true)/batch},{128,1,1});
-      } else if (p1Arithmetic())
-        graph.add(r==1?"p1_expand":"p1_expand4",{s_.outputLatent,a.kvB.weights,s_.gate,s_.heads},p,
-                  {HY4_VALUE_DIMS/16,heads,rows/r},{128,1,1});
-      else graph.add(r==1?"hy4_mla_expand":"hy4_mla_expand4",
-                {s_.outputLatent, a.kvB.weights, s_.gate, s_.heads}, p, {rows/r, heads, 1});
+      } else
+        graph.add("p1_expand",{s_.outputLatent,kvPanel_,s_.gate,s_.heads},p,
+                  {HY4_VALUE_DIMS/16,heads,rows},{128,1,1});
   }
 
+  // The tiles [first, end) of a one-request prompt command that attend through the window ring at a sliding-window
+  // layer: the first run of tiles that start on a 64-row block and whose kv_b product has a ring output, where the
+  // multiply-adds say it pays. A last tile that ends inside a block runs the whole block: the rows after its end read
+  // zero tokens without touching a page and write beyond the tile's rows in scratch of the full tile height.
+  // A (row, head, key) costs 512 + 64 + 512 in the latent form and 192 + 64 + 256 here, over the 576 keys of a 64-row
+  // block, masked ones included; the run's first tile also expands the 512 tokens before it (448 outputs a head from
+  // 512 inputs each). The tile's own tokens cost what the two kv_b products of its rows did.
+  static uint32_t windowRows(uint32_t rows) { return (rows+63)/64*64; }
+  struct WindowTiles { uint32_t first=0,end=0; bool has(const Tile &t) const { return t.index>=first && t.index<end; } };
+  WindowTiles windowTiles(const Command &command,const Hy4AttentionWeights &a,uint32_t layer,bool draft) const {
+    const auto &sequences=command.chunk.sequences;
+    if (!window_.passRows || draft || command.chunk.decode || layout_.sparse(layer) || sequences.size()!=1 ||
+        !a.kvB.encoded || layout_.queryHeads(layer)!=layout_.attentionQueryHeads ||
+        !products_.fitsRing(*a.kvB.encoded,kWindowPrior))
+      return {};
+    const auto fits=[&](const Tile &t) {
+      return t.first%64==0 && windowRows(t.rows)<=tileRows_ && goesOn(command,t,layer) &&
+             products_.fitsRing(*a.kvB.encoded,windowRows(t.rows));
+    };
+    WindowTiles w;
+    const uint32_t count=command.tiles.count();
+    while (w.first<count && !fits(command.tiles[w.first])) ++w.first;
+    w.end=w.first;
+    uint64_t rows=0;
+    while (w.end<count && fits(command.tiles[w.end])) rows+=command.tiles[w.end++].rows;
+    if (!rows) return {};
+    const uint64_t window=layout_.slidingWindow;
+    const uint64_t start=uint64_t{sequences.front().committed}+command.tiles[w.first].first;
+    uint64_t latent=0,expanded=start ? uint64_t{kWindowPrior}*HY4_KV_B_ROWS*HY4_LATENT : 0;   // per head
+    for (uint64_t block=start;block<start+rows;block+=64) {
+      for (uint64_t p=block;p<std::min(block+64,start+rows);++p) latent+=std::min(p+1,window)*(2*HY4_LATENT+HY4_ROPE_DIMS);
+      expanded+=64*(std::min<uint64_t>(block,kWindowPrior)+64)*(HY4_NOPE_DIMS+HY4_ROPE_DIMS+HY4_VALUE_DIMS);
+    }
+    return expanded<latent ? w : WindowTiles{};
+  }
+  // The tokens [first, first + rows) of the request into the ring: their latents, as the pages hold those of [begin, limit),
+  // through kv_b.
+  void windowTokens(CommandGraph &graph,const Sequence &seq,const SplashKvLayer &place,const Hy4AttentionWeights &a,
+                    uint32_t first,uint32_t rows,uint32_t begin,uint32_t limit,uint32_t base) const {
+    graph.add("win_gather_q8",{seq.pageTable,window_.latent,window_.rope},
+              Hy4WindowGather{first,begin,limit,base,place.extent_pages,place.offset,0,0},
+              {1,rows,1},{(HY4_LATENT+HY4_ROPE_DIMS)/2,1,1});
+    const Products::Ring ring{window_.keys,window_.values,(first-base)&(kWindowRing-1)};
+    products_.linear(graph,*a.kvB.encoded,window_.latent,{},rows,0,&ring);
+  }
+
+  // With `keys` alone, the rows write their K/V and index keys and have no queries.
   void addAttention(CommandGraph &graph, const Command &command, const Tile &tile, const Hy4AttentionWeights &a,
-                    uint32_t layer, bool draft=false, uint32_t draftBegin=0) const {
-    const uint32_t rows = tile.rows, heads = layout_.queryHeads(layer);
+                    uint32_t layer, bool draft=false, bool keys=false) const {
+    const uint32_t rows = tile.rows, heads = keys ? 0 : layout_.queryHeads(layer);
     const bool sparse = layout_.sparse(layer);
     const bool edge=projection_.matrixEdge && !command.chunk.decode && rows>=projection_.matrixEdge;
     const uint32_t kvWidth = HY4_LATENT + HY4_ROPE_DIMS, queryWidth = heads * HY4_QUERY_HEAD;
@@ -1140,28 +914,21 @@ struct Target::Impl {
     const MetalBuffer info = view(command.slot.rows, tile.first * uint64_t{sizeof(Hy4RowInfo)});
     // A decode step's lanes are the runtime's lane rows, which a prompt tile's are of its own.
     const MetalBuffer lanes = view(command.slot.lanes, tile.index * uint64_t{kLanes} * sizeof(SplashLaneRows));
-    bool paired=fullPrecision() && rows<=8 && a.queryA.encoded && a.kvA.encoded &&
+    bool paired=!keys && rows<=8 && a.queryA.encoded && a.kvA.encoded &&
         !a.queryA.bias && !a.kvA.bias && products_.queryKV(graph,*a.queryA.encoded,*a.kvA.encoded,
                                                        s_.normed,s_.queryA,s_.kv,rows);
-    if (!paired) linear(graph, a.queryA, s_.normed, s_.queryA, rows, act, act);
-    HY4_CHECK("qa",s_.queryA,layout_.queryRank);
-    norm(graph, s_.queryA, s_.queryNormed, a.queryNorm, rows, layout_.queryRank, layout_.normEps);
-    HY4_CHECK("qnorm",s_.queryNormed,layout_.queryRank);
-    linear(graph, a.queryB, s_.queryNormed, s_.query, rows, act, act);
-    HY4_CHECK("qb",s_.query,queryWidth);
+    if (!keys) {
+      if (!paired) linear(graph, a.queryA, s_.normed, s_.queryA, rows, act, act);
+      norm(graph, s_.queryA, s_.queryNormed, a.queryNorm, rows, layout_.queryRank, layout_.normEps);
+      linear(graph, a.queryB, s_.queryNormed, s_.query, rows, act, act);
+    }
     if (!paired) linear(graph, a.kvA, s_.normed, s_.kv, rows, act, act);
-    HY4_CHECK("kv",s_.kv,kvWidth);
-    if (p1Arithmetic()) {
+    {
       const Hy4KeyParams p{heads,layout_.normEps};
       graph.add("p1_qk_ready",{s_.query,s_.kv,positions,
                 view(s_.frequencies,sparse?0:HY4_ROPE_DIMS/2*f32Bytes),a.kvNorm,s_.latent},p,
                 {ceilDiv(heads,4)+1,rows,1},{128,1,1});
-    } else {
-      norm(graph,s_.kv,s_.latent,a.kvNorm,rows,HY4_LATENT,layout_.normEps,kvWidth,HY4_LATENT);
-      rope(graph,positions,s_.query,rows,heads,queryWidth,HY4_QUERY_HEAD,HY4_NOPE_DIMS,sparse);
-      rope(graph,positions,s_.kv,rows,1,kvWidth,0,HY4_LATENT,sparse);
     }
-    HY4_CHECK("rope",s_.query,queryWidth);
     const SplashKvLayer place = command.kv.layers()[layer];
     const auto &sequences = command.chunk.sequences;
     // A layer whose old pages are packed (kvPack4) keeps its K/V in the rotated basis from the start, so that its
@@ -1183,95 +950,67 @@ struct Target::Impl {
                 Hy4UnpackParams{unpacked_.gpuAddress(),place.extent_pages,place.offset,chunkPages,unpackCapacity},
                 {chunkPages,1,1},{32,1,1});
     // A decode lane's rows are at most its lane cap; a prompt tile's sequence's at most the tile's.
-    // The scheduler capacity can exceed the rows present in this command.
-    // Profiling splits change command topology. Do not use a split run
-    // as service throughput. Bound the extra buffers for large joined work.
-    const bool profile=meter_ && command.tiles.count()<=4;
     const uint32_t laneRows = rows;
-    if (profile) graph.signal(meter_,++meterSerial_);
     // Lane-batched KV write (int8 pages): one dispatch over the pass's rows, each through its lane's page table.
-    // HY4_DRAFT_LANES=1: a batched draft's lanes too (the same kernel per row, no KV ranges for its rows).
-    const bool laneKv = (!draft || draftLanes()) && kvInt8() && laneBatched(command, kLaneKv);
+    const bool laneKv = laneBatched(command);
     if (laneKv) {
-      if (kvRanges_ && !draft)
-        for (uint32_t s = 0; s < sequences.size(); ++s) {
-          const Hy4KvWriteParams q{s, HY4_LATENT, kvWidth, place.extent_pages, place.offset, layer, 0, 0};
-          graph.add("hy4_kv_ranges",{s_.latent, view(s_.kv, HY4_LATENT * activationBytes()), info, lanes, kvRanges_},
-                    q, {1, laneRows, 1}, {32, 1, 1});
-        }
       const auto tables = laneTables(sequences, [](const Sequence &q) { return q.pageTable; });
       std::vector<MetalBuffer> buffers{s_.latent, view(s_.kv, HY4_LATENT * activationBytes()), info, tables[0], lanes};
-      if (!laneTable_) appendLanes(buffers, tables, 1);
-      graph.add(laneTable_ ? "hy4_kv_int8_lanes_lt" : "hy4_kv_int8_lanes", std::move(buffers), {1, laneRows, 1},
+      appendLanes(buffers, tables, 1);
+      graph.add("hy4_kv_int8_lanes", std::move(buffers), {1, laneRows, 1},
                 {HY4_KV_SLOT, 1, 1});
       graph.parameterAt(5, Hy4KvWriteParams{0, HY4_LATENT, kvWidth, place.extent_pages, place.offset, 0, laneRows, 0});
-      if (laneTable_) laneAddresses(graph, tables);
     }
     for (uint32_t s = 0; s < sequences.size() && !laneKv; ++s) {
       const Hy4KvWriteParams p{s, HY4_LATENT, kvWidth, place.extent_pages, place.offset, 0, 0, 0};
-      if (kvRanges_ && !draft) {
-        const Hy4KvWriteParams q{s, HY4_LATENT, kvWidth, place.extent_pages, place.offset, layer, 0, 0};
-        graph.add("hy4_kv_ranges",{s_.latent, view(s_.kv, HY4_LATENT * activationBytes()), info, lanes, kvRanges_},
-                  q, {1, laneRows, 1}, {32, 1, 1});
-      }
-      if (kvInt8() || kvQdq())
-        graph.add(kvInt8() ? "hy4_kv_int8" : "hy4_kv_int8_dq",
-                  {s_.latent, view(s_.kv, HY4_LATENT * activationBytes()), info, sequences[s].pageTable, lanes},
-                  p, {1, laneRows, 1}, {HY4_KV_SLOT, 1, 1});
-      else
-      graph.add(affineKv()?"hy4_kv_affine":"hy4_kv_write",
+      graph.add("hy4_kv_int8",
                 {s_.latent, view(s_.kv, HY4_LATENT * activationBytes()), info, sequences[s].pageTable, lanes},
-                p, {ceilDiv(affineKv()?HY4_LATENT/2:kvWidth, kThreads), laneRows, 1});
+                p, {1, laneRows, 1}, {HY4_KV_SLOT, 1, 1});
     }
-    {
-      if (profile) graph.signal(meter_,++meterSerial_,metal::EventStep::Mark::KvAppend);
+    if (keys) {
+      if (sparse && a.indexer) static_cast<void>(addIndexer(graph, command, tile, *a.indexer, layer, true));
+      return;
+    }
+    // A prompt tile of a sliding-window layer that attends expanded keys and values: its tokens go into the ring, behind
+    // the 512 before the run's first tile (those before the prompt read as zero).
+    const auto windowRun=windowTiles(command,a,layer,draft);
+    const bool windowed=windowRun.has(tile);
+    const uint32_t windowFirst=windowed ? sequences.front().committed+tile.first : 0;
+    const uint32_t windowBase=sequences.front().committed-kWindowPrior;
+    if (windowed) {
+      if (tile.index==windowRun.first && windowFirst)
+        windowTokens(graph,sequences.front(),place,a,windowFirst-kWindowPrior,kWindowPrior,
+                     windowFirst-std::min(windowFirst,layout_.slidingWindow-1),windowFirst,windowBase);
+      windowTokens(graph,sequences.front(),place,a,windowFirst,windowRows(rows),windowFirst,windowFirst+rows,windowBase);
+    } else {
       kvbKeyProduct(graph,command.chunk.decode,a,rows,heads,queryWidth,edge);
       if (packs)
         graph.add("hy4_kv_basis_f32", {s_.queryLatent, view(s_.queryLatent, HY4_LATENT * f32Bytes)},
                   Hy4BasisParams{heads, HY4_Q_LATENT, HY4_Q_LATENT, 1, 0, 0, 0, 0}, {heads, rows, 1}, {64, 1, 1});
     }
-#ifdef HY4_TAP
-    HY4_CHECK("absorbed",s_.queryLatent,heads*HY4_Q_LATENT);
-    if (layer<=5 && !sequences.front().committed && rows<=8) {
-        const Hy4KvWriteParams p{0, HY4_LATENT, kvWidth, place.extent_pages, place.offset, 0, 0, 0};
-        graph.add(std::string("p1_read_kv")+kvSuffix(),{info,sequences.front().pageTable,s_.x},p,{1,rows,1},{HY4_LATENT/2,1,1});
-        HY4_CHECK("cached",s_.x,HY4_LATENT);
-    }
-#endif
-    if (profile) graph.signal(meter_,++meterSerial_);
     // A DSA layer's indexer: its rows' token keys, the groups they complete, and the selection of its rows past
     // the dense ones.
-    const bool reuse = draft && sequences.front().draftLists;
-    const bool useLists = reuse && sequences.front().committed>HY4_INDEX_LIST*HY4_INDEX_GROUP;
-    bool selects = !draft && sparse && a.indexer && addIndexer(graph, command, tile, *a.indexer, layer);
-    // DFly2 shares the corresponding target index and KV layer. The
-    // target stores 511 complete groups plus the source's partial group.
-    // The same attend kernel expands them in order, masks keys >= history
-    // and appends the block's causal ancestors. No local window in F4s.
-    if (useLists || (selects && sequences.front().draftLists)) {
+    // The drafter shares the index of the target layer whose keys it reads: a target row past the dense prefix leaves
+    // its selected groups to the request (draftLists: 511 complete groups and the row's own), and the request's next
+    // block attends them, with the block's rows before each row. A lane still inside the prefix lists every group.
+    constexpr uint32_t dense=HY4_INDEX_LIST*HY4_INDEX_GROUP;
+    const bool selects = draft ? std::ranges::any_of(sequences,[](const Sequence &q) { return q.committed>dense; })
+                               : sparse && a.indexer && addIndexer(graph, command, tile, *a.indexer, layer);
+    if (selects && sequences.front().draftLists) {
       constexpr uint64_t bytes=HY4_INDEX_LIST*sizeof(uint32_t);
       const auto &layers=weights_.draft.layers;
       const uint64_t stride=layers.size()*bytes;
       for (size_t j=0;j<layers.size();++j) if (layers[j].target==layer) {
-        if (draft && sequences.size()==1) {
-          const auto &seq=sequences.front();
-          auto src=view(seq.draftLists,seq.sourceRow*stride+j*bytes,bytes);
-          graph.add("state_copy",{src,s_.indexSelected},StateCodecParams{0,bytes,0,bytes/16,0},
-                    {1,rows,1},{bytes/16,1,1});
-          selects=true;
-        } else if (draft) {
-          // DRAFT: a batched draft's lanes each copy their own source list to their rows.
-          for (const auto &seq:sequences) {
-            auto src=view(seq.draftLists,seq.sourceRow*stride+j*bytes,bytes);
+        for (const auto &seq:sequences) {
+          if (draft) {
+            const auto src=seq.committed>dense ? view(seq.draftLists,seq.sourceRow*stride+j*bytes,bytes) : allGroups_;
             graph.add("state_copy",{src,view(s_.indexSelected,uint64_t{seq.rowBegin}*bytes)},
                       StateCodecParams{0,bytes,0,bytes/16,0},{1,seq.rows,1},{bytes/16,1,1});
+            continue;
           }
-          selects=true;
-        } else for (const auto &seq:sequences) {
           // Intersect the necessary lane rows with this tile and skip
           // dense source positions, whose lists have never been written.
           const uint32_t end=seq.rowBegin+seq.rows;
-          const uint32_t dense=HY4_INDEX_LIST*HY4_INDEX_GROUP;
           const auto lo=std::max({tile.first,command.chunk.decode ? seq.rowBegin : end-1,
                                  seq.rowBegin+(dense-std::min(dense,seq.committed))});
           const auto hi=std::min(end,tile.first+rows);
@@ -1283,25 +1022,17 @@ struct Target::Impl {
                     {1,hi-lo,1},{bytes/16,1,1});
         }
       }
-      if (useLists && !selects) throw std::logic_error("missing DFly target index");
     }
     const bool decodeRows = command.chunk.decode;
     // Sushi short rows use two products and a separate sink-softmax.
     // Contiguous positions, before either eviction or index selection.
-    // Benchmark-only check (HY4_KV_SIMPLE=1): every attention through hy4_mla_attend (one float reader per head).
-    static const bool simpleAttention=[]{const auto *e=std::getenv("HY4_KV_SIMPLE"); return e && std::string_view(e)=="1";}();
-    const bool shortRows=!packedKeys && !simpleAttention && !draftBegin && p1Arithmetic() && rows<=16 && !selects && heads%8==0 &&
+    const bool shortRows=!packedKeys && rows<=16 && !selects && heads%8==0 &&
         std::ranges::all_of(sequences,[&](const Sequence &seq) {
           const auto n=seq.committed+seq.rows;
           return n<=shortAttentionLimit() &&
                  (sparse || n<=layout_.slidingWindow);
         });
-    // Decode passes above splitAttentionRows_ rows (several requests' verify blocks) stay on the tensor kernels, their
-    // key splits capped so rows x splits fit the split scratch; they used to fall to hy4_mla_attend (+69 ms a pass
-    // from 16 to 17 rows). HY4_TC_WIDE=0 restores that (A/B).
-    static const bool tcWide=[]{const auto *e=std::getenv("HY4_TC_WIDE"); return !e || std::string_view(e)!="0";}();
-    const bool tcAttend = !simpleAttention && !shortRows && heads % 16 == 0 &&
-                          (!decodeRows || rows <= splitAttentionRows_ || tcWide);
+    const bool tcAttend = !shortRows && heads % 16 == 0;
     bool splitKeys=decodeRows && std::ranges::any_of(sequences,[](const Sequence &seq){
       return seq.committed+seq.rows>HY4_INDEX_GROUP*kAttendSplits;
     });
@@ -1310,8 +1041,7 @@ struct Target::Impl {
       splits = std::max(1u, std::min(splits, splitAttentionRows_ * kAttendSplitsMax / rows));
     // Few rows over packed pages: each group of tokens they attend is decoded once, for every row, head and use.
     const bool gathers = packedKeys && gather_ && !unpacks && tcAttend && rows <= HY4_GATHER_ROWS &&
-        command.tiles.count() == 1 && !laneTable_ && sequences.size() <= kLanes && !draftBegin &&
-        (!draft || sequences.size() == 1 || draftLanes()) &&
+        command.tiles.count() == 1 && sequences.size() <= kLanes &&
         uint64_t{rows} * splits <= uint64_t{splitAttentionRows_} * kAttendSplitsMax &&
         std::ranges::all_of(sequences, [&](const Sequence &seq) {
           const auto past = seq.committed + seq.rows;
@@ -1329,9 +1059,21 @@ struct Target::Impl {
       graph.add("hy4_kv_need", std::move(need), g, {count, 1, 1}, {128, 1, 1});
       decode.insert(decode.end(), {gatherList_, unpacked_});
       graph.add("hy4_kv_gather", std::move(decode), g,
-                {ceilDiv(std::min(capacity, most * HY4_INDEX_LIST), 128 / HY4_INDEX_GROUP), count, 1}, {128, 1, 1});
+                {ceilDiv(std::min(capacity, most * HY4_INDEX_LIST), 128 / HY4_INDEX_GROUP), count, 1}, {512, 1, 1});
     }
-    for (uint32_t s = 0; s < sequences.size(); ++s) {
+    if (windowed) {
+      // The gate first: the logits of a pass lie above it. A pass writes the heads over the queries of its own rows.
+      linear(graph, a.gate, s_.normed, s_.gate, rows, act, act);
+      for (uint32_t row0=0;row0<windowRows(rows);row0+=window_.passRows) {
+        const uint32_t blocks=std::min(window_.passRows,windowRows(rows)-row0)/64;
+        const Hy4WindowParams p{row0,heads,queryWidth,windowFirst,windowBase,layout_.slidingWindow,
+                                1.0F/std::sqrt(static_cast<float>(HY4_QUERY_HEAD)),0};
+        graph.add("win_scores",{s_.query,window_.keys,window_.rope,window_.logits},p,
+                  {kWindowKeys/64,blocks,heads},{128,1,1});
+        graph.add("win_values",{window_.logits,window_.values,a.sinks,s_.gate,s_.heads},p,{1,blocks,heads},{512,1,1});
+      }
+    }
+    for (uint32_t s = 0; s < sequences.size() && !windowed; ++s) {
       const Hy4AttendParams p{s,
                               heads,
                               queryWidth,
@@ -1341,69 +1083,38 @@ struct Target::Impl {
                               1.0F / std::sqrt(static_cast<float>(HY4_QUERY_HEAD)),
                               selects ? HY4_INDEX_TOP : 0u,
                               tcAttend ? splits : 1u,
-                              draftBegin,
+                              0,
                               0,
                               0};
       // The heads batched on the tensor units, 16 a threadgroup (hy4_attend_tc.metal); a decode step's rows
       // split their keys over threadgroups (hy4_mla_merge after the lanes).
-      if (!packedKeys && !simpleAttention && rangeCore_ && !decodeRows && !selects && (edge || rows%projectionTile_==0) && heads%16==0) {
-        graph.add(std::string("p1_range")+kvSuffix(),{s_.queryLatent,info,sequences[s].pageTable,a.sinks,s_.outputLatent,lanes},
+      if (!packedKeys && !decodeRows && !selects && (edge || rows%projectionTile_==0) && heads%16==0) {
+        graph.add("p1_range_q8",{s_.queryLatent,info,sequences[s].pageTable,a.sinks,s_.outputLatent,lanes},
                   p,{heads/16,laneRows,1},{HY4_LATENT,1,1});
       } else if (shortRows) {
         const auto keys=sequences[s].committed+sequences[s].rows;
         const bool tiny=!draft && decodeRows && keys<=8 && keys<=projection_.shortKeys && rows>=2 && rows<=8;
-        graph.add(std::string(tiny ? "p1_short8" : keys<=projection_.shortKeys ? "p1_short16" : "p1_short")+kvSuffix(),
+        graph.add(tiny ? "p1_short8_q8" : keys<=projection_.shortKeys ? "p1_short16_q8" : "p1_short_q8",
                   {s_.queryLatent,info,sequences[s].pageTable,a.sinks,s_.outputLatent,lanes},
                   p,{laneRows,heads/8,1},{256,1,1});
       } else if (tcAttend) {
         // The kernel's params sit at buffer(kTcAttendBuffers) (hy4_attend_tc.metal): checked with the rest.
         std::vector<MetalBuffer> buffers{s_.queryLatent, s_.query, info, sequences[s].pageTable, a.sinks,
                                          s_.outputLatent, lanes, s_.indexSelected, s_.attendParts, s_.attendMaxima};
-        // Each request's dispatch covers its own rows (the kernel reads them from lanes[]); the whole pass's
-        // rows, with the extra threadgroups returning at once, before HY4_TC_WIDE.
-        const uint32_t tcRows = tcWide && decodeRows && sequences[s].rows ? std::min(sequences[s].rows, laneRows) : laneRows;
+        const uint32_t tcRows = decodeRows && sequences[s].rows ? std::min(sequences[s].rows, laneRows) : laneRows;
         checkAttendTc(p, buffers.size(), tcRows, sequences.size());
         // Dense draft history can take the page path. Index Share uses normal sparse attention.
         // Keep the short two-row path where staging is cheaper.
-        // DRAFT: a batched draft chooses by each lane's own block (one lane: its rows are the tile's).
+        // A batched draft chooses by each lane's own block (one lane: its rows are the tile's).
         const uint32_t blockRows = draft ? sequences[s].rows : rows;
         const bool pageKeys = !packedKeys && draft && !selects && sparse && heads == 32 && blockRows <= 6 &&
             sequences[s].committed >= (blockRows == 2 ? draftKernels_.pageKeysTwoRows :
-                                                        draftKernels_.pageKeysManyRows) && p1Arithmetic();
-        const char *attention=pageKeys ? "hy4_mla_draft" : sparse ? "hy4_mla_attend_tc" : "hy4_mla_attend_tcw";
-        if (!draft && !sparse && !selects && decodeRows && heads==64 && p1Arithmetic() && splitKeys) {
-            if (rows==1 || rows==2 || rows==3 || rows==7) attention="hy4_mla_w1";
+                                                        draftKernels_.pageKeysManyRows);
+        const char *attention=pageKeys ? "hy4_mla_draft_q8l" : sparse ? "hy4_mla_attend_tc_q8l" : "hy4_mla_attend_tcw_q8l";
+        if (!draft && !sparse && !selects && decodeRows && heads==64 && splitKeys) {
+            if (rows==1 || rows==2 || rows==3 || rows==7) attention="hy4_mla_w1_q8l";
         }
-        // INT8 pages: one kernel for every case (its keys staged; hy4_attend_tc.metal).
-        // INT8 pages: the q8 kernel under the BF16 choice's name (one kernel; the names separate uses in profiles).
-        // O += P V from an int8 stage (measured faster than in place); HY4_KV8_PV=direct (benchmark A/B) reads
-        // whole dense chunks in place.
-        static const bool directPv=[]{const auto *e=std::getenv("HY4_KV8_PV"); return e && std::string_view(e)=="direct";}();
-        std::string q8name;
-        if (kvInt8()) {
-          q8name=std::string(attention)+"_q8"+(directPv?"d":"");
-          if (q8name.rfind("hy4_mla_w1",0)!=0 && q8name.rfind("hy4_mla_draft",0)!=0)
-            q8name=std::string("hy4_mla_attend_tc_q8")+(directPv?"d":"");
-          const bool windowName=!sparse && q8name.rfind("hy4_mla_attend_tc",0)==0;
-          static const char *diag=std::getenv("HY4_KV8_DIAG");
-          if (diag && *diag && !directPv && q8name.find("draft")==std::string::npos) q8name+=std::string("x")+diag;
-          // Default "l": fp32 queries, half probabilities written over the scores, one 32-code stage, 13.9 KB of
-          // threadgroup memory (below the BF16 kernel's 16.5 KB); at parity with BF16 on 2-6 row passes in the pass
-          // ledger, where the larger-memory variants (h, hq) lost 0.5-1.1 ms on verify blocks (KV8_K.md). HY4_KV8_P=float|half|halfq|mixed|low|lnoskip (benchmark A/B).
-          static const std::string pick=[]{const auto *e=std::getenv("HY4_KV8_P"); return std::string(e?e:"");}();
-          if (!directPv && !(diag && *diag)) {
-            if (pick=="half") q8name+="h";
-            else if (pick=="halfq") q8name+="hq";
-            else if (pick=="low") q8name+="l";
-            else if (pick=="lnoskip") q8name=windowName ? "hy4_mla_attend_tcw_q8ln" : q8name+"ln";
-            else if (pick=="mixed") q8name+=q8name.rfind("hy4_mla_attend_tc",0)==0 && sparse ? "hq" : "h";
-            else if (pick!="float") q8name=windowName ? "hy4_mla_attend_tcw_q8l" : q8name+"l";
-          }
-          if (packedKeys) q8name=unpacks && chunkPages<=unpackCapacity ? "hy4_mla_attend_tc_q8l" : "hy4_mla_attend_tc_q8lp";
-          attention=q8name.c_str();
-        }
-        // HY4_ATTEND_G32=1 (A/B): 32 heads a threadgroup and a product (hy4_mla_attend_g32), both formats.
-        static const bool g32=[]{const auto *e=std::getenv("HY4_ATTEND_G32"); return e && std::string_view(e)=="1";}();
+        if (packedKeys) attention=unpacks && chunkPages<=unpackCapacity ? "hy4_mla_attend_tc_q8l" : "hy4_mla_attend_tc_q8lp";
         if (gathers) {   // every request's rows in one dispatch, as lane-batched below
           Hy4AttendParams q = p;
           q.lane = 0;
@@ -1416,10 +1127,10 @@ struct Target::Impl {
           graph.parameterAt(kTcAttendBuffers, q);
           break;
         }
-        // Lane-batched (HY4_LANE_BATCH): the default int8 kernels take every request's rows in one dispatch, each row
+        // Lane-batched: the default int8 kernels take every request's rows in one dispatch, each row
         // through its lane's page table; the grid is the pass's rows, as the per-request dispatches' sum.
         const std::string_view chosenName(attention);
-        if (!unpacks && (!draft || draftLanes()) && !(g32 && heads % 32 == 0) && s == 0 && laneBatched(command, kLaneAttend) &&
+        if (!unpacks && s == 0 && laneBatched(command) &&
             (chosenName == "hy4_mla_attend_tc_q8l" || chosenName == "hy4_mla_attend_tc_q8lp" || chosenName == "hy4_mla_attend_tcw_q8l" ||
              chosenName == "hy4_mla_w1_q8l")) {
           if (uint64_t{laneRows} * splits > uint64_t{splitAttentionRows_} * kAttendSplitsMax)
@@ -1429,11 +1140,10 @@ struct Target::Impl {
           q.rows = laneRows;
           const auto tables = laneTables(sequences, [](const Sequence &x) { return x.pageTable; });
           buffers[3] = tables[0];
-          if (!laneTable_) appendLanes(buffers, tables, 1);
-          graph.add(std::string(attention) + (laneTable_ ? "_lanes_lt" : "_lanes"), std::move(buffers),
+          appendLanes(buffers, tables, 1);
+          graph.add(std::string(attention) + "_lanes", std::move(buffers),
                     {laneRows, heads / 16, splits}, {128, 1, 1});
           graph.parameterAt(kTcAttendBuffers, q);
-          if (laneTable_) laneAddresses(graph, tables);
           break;
         }
         if (unpacks) {
@@ -1442,9 +1152,6 @@ struct Target::Impl {
           buffers.push_back(sequences[s].pageTable);
           graph.add(attention, std::move(buffers), {tcRows, heads / 16, splits}, {128, 1, 1});
           graph.parameterAt(kTcAttendBuffers, p);
-        } else if (!packedKeys && g32 && heads % 32 == 0) {
-          graph.add(kvInt8() ? "hy4_mla_g32_q8" : "hy4_mla_g32", std::move(buffers), p,
-                    {tcRows, heads / 32, splits}, {256, 1, 1});
         } else
         graph.add(attention, std::move(buffers), p,
                   {tcRows, heads / 16, splits}, {128, 1, 1});
@@ -1452,7 +1159,7 @@ struct Target::Impl {
       else if (packs)
         throw std::logic_error("Hy4FlashTarget: a packing layer has no reader for these rows");
       else
-        graph.add(std::string("hy4_mla_attend")+kvSuffix(),
+        graph.add("hy4_mla_attend_q8",
                   {s_.queryLatent, s_.query, info, sequences[s].pageTable, a.sinks, s_.outputLatent, lanes,
                    s_.indexSelected},
                   p, {laneRows, heads, 1});
@@ -1464,11 +1171,7 @@ struct Target::Impl {
     // A block spanning the short-attention cutoff used to run *every* row
     // with the later kernel. Restore just the serial prefix after the merge.
     // Both paths see identical causal KV slots. No proposal is discarded.
-    static const bool verifyPrefix=[] {
-      const auto *value=std::getenv("HY4_EXACT_VERIFY_PREFIX");
-      return value && std::string_view(value)=="1";
-    }();
-    if (!simpleAttention && !draftBegin && (verifyPrefix || sequences.size()>1) && p1Arithmetic() && decodeRows && !shortRows && (rows<=splitAttentionRows_ || tcAttend) && heads%8==0) {
+    if (sequences.size()>1 && decodeRows && !shortRows && (rows<=splitAttentionRows_ || tcAttend) && heads%8==0) {
       const uint32_t limit=sparse ? shortAttentionLimit() : std::min(shortAttentionLimit(),layout_.slidingWindow);
       for (uint32_t s=0;s<sequences.size();++s) {
         const auto &seq=sequences[s];
@@ -1477,30 +1180,25 @@ struct Target::Impl {
         const Hy4AttendParams p{s,heads,queryWidth,sparse ? 0u : layout_.slidingWindow,
                                 place.extent_pages,place.offset,1.0F/std::sqrt(static_cast<float>(HY4_QUERY_HEAD)),
                                 0,1,0,0,0};
-        graph.add(std::string(seq.committed+prefix<=projection_.shortKeys ? "p1_short16" : "p1_short")+kvSuffix(),
+        graph.add(seq.committed+prefix<=projection_.shortKeys ? "p1_short16_q8" : "p1_short_q8",
                   {s_.queryLatent,info,seq.pageTable,a.sinks,s_.outputLatent,lanes},
                   p,{prefix,heads/8,1},{256,1,1});
       }
     }
-    if (profile) graph.signal(meter_,++meterSerial_,metal::EventStep::Mark::Attention);
-    linear(graph, a.gate, s_.normed, s_.gate, rows, act, act);
-    HY4_CHECK("gate",s_.gate,heads*HY4_VALUE_DIMS);
-    HY4_CHECK("attend",s_.outputLatent,heads*HY4_LATENT);
-    if (packs)
-      graph.add("hy4_kv_basis_f32", {s_.outputLatent, s_.outputLatent},
-                Hy4BasisParams{heads, HY4_LATENT, 0, 0, 1, 0, 0, 0}, {heads, rows, 1}, {64, 1, 1});
-    {
+    if (!windowed) {
+      linear(graph, a.gate, s_.normed, s_.gate, rows, act, act);
+      if (packs)
+        graph.add("hy4_kv_basis_f32", {s_.outputLatent, s_.outputLatent},
+                  Hy4BasisParams{heads, HY4_LATENT, 0, 0, 1, 0, 0, 0}, {heads, rows, 1}, {64, 1, 1});
       kvbValueProduct(graph,command.chunk.decode,a,rows,heads,edge);
     }
     linear(graph, a.output, s_.heads, s_.x, rows, act, act);
-    HY4_CHECK("heads",s_.heads,heads*HY4_VALUE_DIMS);
   }
 
-  // HY4_LANE_BATCH, indexer: a decode pass of several requests in one tile, its rows within the lane score rows, on the
+  // Indexer: a decode pass of several requests in one tile, its rows within the lane score rows, on the
   // decode step kernels (p1_index_step_*).
   bool laneIndex(const Command &command) const {
-    return laneBatched(command, kLaneIndex) && command.slot.laneItems && command.chunk.rows <= kLaneScoreRows &&
-           matrixIndex_;
+    return laneBatched(command) && command.slot.laneItems && command.chunk.rows <= kLaneScoreRows;
   }
   // The pass's indexer work as lists (the same for every DSA layer): groups its lanes' rows complete (lane, group,
   // committed, first row), pending-key copies (lane, j, through, committed), and score batches (lane, row0, rows,
@@ -1560,40 +1258,34 @@ struct Target::Impl {
     const uint64_t poolCount = l.pool.size(), pendingCount = l.pending.size();
     if (poolCount) {
       std::vector<MetalBuffer> b{slot.indexKeys, pool, s_.frequencies, slot.laneItems};
-      if (!laneTable_) {
-        appendLanes(b, pendingIn);
-        appendLanes(b, tables);
-      }
-      graph.add(laneTable_ ? "hy4_index_pool_lanes_lt" : "hy4_index_pool_lanes", std::move(b),
+      appendLanes(b, pendingIn);
+      appendLanes(b, tables);
+      graph.add("hy4_index_pool_lanes", std::move(b),
                 {static_cast<uint32_t>(poolCount), 1, 1}, {HY4_INDEX_DIM, 1, 1});
       graph.parameterAt(4, Hy4LaneIndexParams{static_cast<uint32_t>(poolCount), indexOffset, layout_.normEps, 0});
-      if (laneTable_) laneAddresses(graph, pendingIn, &tables);
     }
     if (pendingCount) {
       const auto pendingOut = laneTables(sequences, [&](const Sequence &q) { return view(q.auxiliaryOut, place * pendingBytes); });
       std::vector<MetalBuffer> b{slot.indexKeys, lanes, view(slot.laneItems, poolCount * 16)};
-      if (!laneTable_) {
-        appendLanes(b, pendingIn);
-        appendLanes(b, pendingOut);
-      }
-      graph.add(laneTable_ ? "hy4_index_pending_lanes_lt" : "hy4_index_pending_lanes", std::move(b),
+      appendLanes(b, pendingIn);
+      appendLanes(b, pendingOut);
+      graph.add("hy4_index_pending_lanes", std::move(b),
                 {static_cast<uint32_t>(pendingCount), 1, 1}, {HY4_INDEX_DIM, 1, 1});
       graph.parameterAt(3, Hy4LaneIndexParams{static_cast<uint32_t>(pendingCount), 0, 0.0F,
                                               static_cast<uint32_t>(layout_.indexPendingBytes() / 2)});
-      if (laneTable_) laneAddresses(graph, pendingIn, &pendingOut, true);
     }
     if (l.batches.empty()) return false;
     const MetalBuffer positions = view(slot.positions, tile.first * 4ull);
-    const bool narrow = p1Arithmetic() && rows <= indexNarrowRows();
+    const bool narrow = rows <= indexNarrowRows();
     if (narrow && !x.query.encoded && !x.query.bias && x.query.inputs == 1024 &&
         x.query.outputs == HY4_INDEX_HEADS * HY4_INDEX_DIM) {
-      // p1_index_query1/2/3/4/5/7 exist; 9-16 rows (HY4_INDEX_NARROW) take groups of 4, 2 or 1.
+      // p1_index_query1/2/3/4/5/7 exist; 9-16 rows take groups of 4, 2 or 1.
       const uint32_t reuse = rows>1 && rows<=8 && rows%2 ? rows : rows % 4 == 0 ? 4 : rows % 2 == 0 ? 2 : 1;
       graph.add("p1_index_query" + std::to_string(reuse), {x.query.weights, s_.queryNormed, s_.indexQuery},
                 {x.query.outputs, rows / reuse, 1}, {32, 1, 1});
     } else linear(graph, x.query, s_.queryNormed, s_.indexQuery, rows, act, "bf16");
     rope(graph, positions, s_.indexQuery, rows, HY4_INDEX_HEADS, HY4_INDEX_HEADS * HY4_INDEX_DIM, HY4_INDEX_DIM,
-         HY4_INDEX_DIM - HY4_ROPE_DIMS, true,true);
+         HY4_INDEX_DIM - HY4_ROPE_DIMS, true);
     if (narrow && !x.headWeight.encoded && !x.headWeight.bias && x.headWeight.inputs == HY4_HIDDEN &&
         x.headWeight.outputs == HY4_INDEX_HEADS) {
       graph.add("p1_index_heads", {x.headWeight.weights, s_.normed, s_.indexWeights},
@@ -1609,11 +1301,10 @@ struct Target::Impl {
       if (groups > stride) throw std::invalid_argument("a Hy4 row past the indexer's native context");
       std::vector<MetalBuffer> b{s_.indexQuery, s_.indexWeights, info, lanes, tables[0], s_.laneScores,
                                  view(slot.laneItems, batchItems + uint64_t{l.first[r]} * 16)};
-      if (!laneTable_) appendLanes(b, tables, 1);
-      graph.add("p1_index_step_" + std::to_string(r) + (laneTable_ ? "_lanes_lt" : "_lanes"), std::move(b),
+      appendLanes(b, tables, 1);
+      graph.add("p1_index_step_" + std::to_string(r) + "_lanes", std::move(b),
                 {ceilDiv(groups, 64), l.count[r], 1}, {128, 1, 1});
       graph.parameterAt(6, Hy4IndexScoreParams{0, 0, stride, indexOffset, HY4_INDEX_TOP, scale, 0, 0});
-      if (laneTable_) laneAddresses(graph, tables);
     }
     graph.add("hy4_index_select_lanes", {s_.laneScores, info, lanes, s_.indexSelected, view(slot.laneItems, batchItems)},
               {HY4_INDEX_SCORE_ROWS, static_cast<uint32_t>(l.batches.size()), 1}, {1024, 1, 1});
@@ -1625,10 +1316,10 @@ struct Target::Impl {
   // sequence's groups its rows of the tile complete into its index, and after its last rows its pending keys (a
   // decode lane's commit pools its accepted rows', addStateCommit); then, when a row of the tile is past
   // HY4_INDEX_TOP groups, the rows' queries and head weights, and in batches of HY4_INDEX_SCORE_ROWS rows of a
-  // lane their scores and selections. Whether it selected (the attention of its rows past the dense ones reads
-  // their selections).
+  // lane their scores and selections, unless only their `keys` are wanted. Whether it selected (the attention of its
+  // rows past the dense ones reads their selections).
   bool addIndexer(CommandGraph &graph, const Command &command, const Tile &tile, const Hy4IndexerWeights &x,
-                  uint32_t layer) const {
+                  uint32_t layer, bool keysOnly = false) const {
     const Slot &slot = command.slot;
     const auto &sequences = command.chunk.sequences;
     const uint32_t rows = tile.rows, place = layout_.sparseIndex(layer);
@@ -1637,7 +1328,7 @@ struct Target::Impl {
     const MetalBuffer pool = view(s_.indexPool, place * poolBytes, poolBytes);
     const MetalBuffer chunkKeys = slot.indexKeys;
     const MetalBuffer keys = view(chunkKeys, uint64_t{tile.first} * kIndexKeyBytes);
-    if (p1Arithmetic() && rows<=indexNarrowRows() && !x.tokenKey.encoded && !x.tokenKey.bias &&
+    if (rows<=indexNarrowRows() && !x.tokenKey.encoded && !x.tokenKey.bias &&
         x.tokenKey.inputs==HY4_HIDDEN && x.tokenKey.outputs==HY4_INDEX_DIM) {
       graph.add("p1_index_key",{x.tokenKey.weights,s_.normed,keys},
                 {HY4_INDEX_DIM,rows,1},{32,1,1});
@@ -1689,11 +1380,11 @@ struct Target::Impl {
         batches.push_back({s, row0, (first + std::min(row0 + HY4_INDEX_SCORE_ROWS, count) - 1) / HY4_INDEX_GROUP,
                            std::min(count - row0, HY4_INDEX_SCORE_ROWS)});
     }
-    if (batches.empty()) return false;
+    if (keysOnly || batches.empty()) return false;
     const MetalBuffer positions = view(slot.positions, tile.first * 4ull);
     const MetalBuffer info = view(slot.rows, tile.first * uint64_t{sizeof(Hy4RowInfo)});
     const MetalBuffer lanes = view(slot.lanes, tile.index * uint64_t{kLanes} * sizeof(SplashLaneRows));
-    const bool narrow = p1Arithmetic() && rows <= indexNarrowRows();
+    const bool narrow = rows <= indexNarrowRows();
     if (narrow && !x.query.encoded && !x.query.bias && x.query.inputs == 1024 &&
         x.query.outputs == HY4_INDEX_HEADS * HY4_INDEX_DIM) {
       const uint32_t reuse = command.chunk.decode && rows>1 && rows<=8 && rows%2 ? rows :
@@ -1702,7 +1393,7 @@ struct Target::Impl {
                 {x.query.outputs, rows / reuse, 1}, {32, 1, 1});
     } else linear(graph, x.query, s_.queryNormed, s_.indexQuery, rows, act, "bf16");
     rope(graph, positions, s_.indexQuery, rows, HY4_INDEX_HEADS, HY4_INDEX_HEADS * HY4_INDEX_DIM, HY4_INDEX_DIM,
-         HY4_INDEX_DIM - HY4_ROPE_DIMS, true,true);
+         HY4_INDEX_DIM - HY4_ROPE_DIMS, true);
     if (narrow && !x.headWeight.encoded && !x.headWeight.bias && x.headWeight.inputs == HY4_HIDDEN &&
         x.headWeight.outputs == HY4_INDEX_HEADS) {
       graph.add("p1_index_heads", {x.headWeight.weights, s_.normed, s_.indexWeights},
@@ -1711,53 +1402,72 @@ struct Target::Impl {
     // heads^-0.5 x dim^-0.5.
     const float scale = 1.0F / std::sqrt(static_cast<float>(HY4_INDEX_HEADS * HY4_INDEX_DIM));
     const uint32_t stride = indexScoreStride(layout_);
-    for (const Batch &b : batches) {
+    for (size_t i = 0; i < batches.size();) {
+      const Batch &b = batches[i++];
       const MetalBuffer &table = sequences[b.lane].indexTable;
       if (!table) throw std::invalid_argument("a Hy4 lane without its index table");
       if (b.groups > stride) throw std::invalid_argument("a Hy4 row past the indexer's native context");
-      const Hy4IndexScoreParams sp{b.lane, b.row0, stride, indexOffset, HY4_INDEX_TOP, scale, 0, 0};
       // Only whole, live row tiles (no padded query reads). A batch belongs
       // to one lane and starts after the dense prefix of that lane.
-      const bool matrix = matrixIndex_ && !command.chunk.decode && b.live == HY4_INDEX_SCORE_ROWS;
-      const bool step = matrixIndex_ && command.chunk.decode &&
+      const bool matrix = !command.chunk.decode && b.live == HY4_INDEX_SCORE_ROWS;
+      const bool step = command.chunk.decode &&
                         (b.live >= 1 && b.live <= 8);
+      // Consecutive whole prompt batches can share one score/selection grid. Pack
+      // only their live group range into the existing native-context scratch.
+      uint32_t tiles = 1, columns = b.groups;
+      if (matrix) {
+        while (i < batches.size()) {
+          const Batch &next = batches[i];
+          if (next.lane != b.lane || next.live != HY4_INDEX_SCORE_ROWS ||
+              next.row0 != b.row0 + tiles * HY4_INDEX_SCORE_ROWS ||
+              next.groups > stride / (tiles + 1)) break;
+          columns = next.groups;
+          ++tiles;
+          ++i;
+        }
+      }
+      const uint32_t pitch = tiles > 1 ? columns : stride;
+      const Hy4IndexScoreParams sp{b.lane, b.row0, pitch, indexOffset, HY4_INDEX_TOP, scale, 0, 0};
       const auto name = step ? "p1_index_step_" + std::to_string(b.live)
                              : matrix ? "hy4_index_score_prefill" : "hy4_index_score";
       const uint32_t groups = step ? 64u : matrix ? HY4_INDEX_TILE_GROUPS : 32u;
       graph.add(name, {s_.indexQuery, s_.indexWeights, info, lanes, table, s_.indexScores}, sp,
-                {ceilDiv(b.groups, groups), step || matrix ? 1u : HY4_INDEX_SCORE_ROWS / 4, 1}, {128, 1, 1});
-      const Hy4IndexSelectParams lp{b.lane, b.row0, stride, HY4_INDEX_TOP};
+                {ceilDiv(columns, groups), step || matrix ? tiles : HY4_INDEX_SCORE_ROWS / 4, 1}, {128, 1, 1});
+      const Hy4IndexSelectParams lp{b.lane, b.row0, pitch, HY4_INDEX_TOP};
       graph.add("hy4_index_select", {s_.indexScores, info, lanes, s_.indexSelected}, lp,
-                {HY4_INDEX_SCORE_ROWS, 1, 1}, {1024, 1, 1});
+                {HY4_INDEX_SCORE_ROWS, tiles, 1}, {1024, 1, 1});
     }
     return true;
   }
 
-  void addDense(CommandGraph &graph, const Hy4FfnWeights &f, uint32_t rows) const {
-    const uint32_t width = f.gate.outputs;
-    linear(graph, f.gate, s_.normed, s_.denseGateUp, rows, act, act, 0, 2 * width, 0);
-    linear(graph, f.up, s_.normed, s_.denseGateUp, rows, act, act, 0, 2 * width, width);
-    const Hy4SwigluParams p{rows, width, 2 * width, 0.0F};
-    graph.add("hy4_swiglu", {s_.denseGateUp, s_.denseActivation}, p, {ceilDiv(width, kThreads), rows, 1});
-    linear(graph, f.down, s_.denseActivation, s_.x, rows, act, act);
+  // A tile's FFN input. The scratch holds a tile of the full height: in a command of no more rows than that, each tile
+  // has rows of its own, which stay live beside the other tiles'.
+  bool wholeFfn(const Command &command) const { return command.chunk.rows <= tileRows_; }
+  MetalBuffer ffnInput(const Command &command, const Tile &tile) const {
+    return wholeFfn(command) ? rowsOf(s_.normed, tile.first, layout_.hiddenSize) : s_.normed;
   }
 
-  // The shared expert, unclamped: into branch (layer 1, nothing routed) or the command's shared rows.
-  void addShared(CommandGraph &graph, const Hy4FfnWeights &f, const Tile &tile, bool routes, bool withLatent=false) const {
+  void addDense(CommandGraph &graph, const Hy4FfnWeights &f, const MetalBuffer &in, uint32_t rows) const {
+    feedForward(graph, f, in, rows);
+  }
+
+  // The shared expert, unclamped, into the command's shared rows.
+  void addShared(CommandGraph &graph, const Hy4FfnWeights &f, const Tile &tile, const MetalBuffer &in,
+                 bool withLatent=false) const {
     const uint32_t width = layout_.expertIntermediateSize, rows = tile.rows;
-    bool together=withLatent && fullPrecision() && rows<=8 && f.gate.encoded && f.up.encoded &&
+    bool together=withLatent && rows<=8 && f.gate.encoded && f.up.encoded &&
         f.routedDown.encoded && !f.gate.bias && !f.up.bias && !f.routedDown.bias &&
         products_.shared(graph,*f.gate.encoded,*f.up.encoded,*f.routedDown.encoded,
-                         s_.normed,s_.sharedGateUp,rowsOf(s_.latentRows,tile.first,width,4),rows);
+                         in,s_.sharedGateUp,rowsOf(s_.latentRows,tile.first,width,4),rows);
     if (!together) {
-      linear(graph, f.gate, s_.normed, s_.sharedGateUp, rows, act, act, 0, 2 * width, 0);
-      linear(graph, f.up, s_.normed, s_.sharedGateUp, rows, act, act, 0, 2 * width, width);
+      linear(graph, f.gate, in, s_.sharedGateUp, rows, act, act);
+      linear(graph, f.up, in, rowsOf(s_.sharedGateUp, rows, width), rows, act, act);
     }
-    const Hy4SwigluParams p{rows, width, 2 * width, 0.0F};
+    // One product writes gate and up side by side in each row, two products a plane each.
+    const Hy4SwigluParams p{rows, width, together ? 2 * width : width, together ? width : rows * width};
     graph.add("hy4_swiglu", {s_.sharedGateUp, s_.sharedActivation}, p, {ceilDiv(width, kThreads), rows, 1});
-    linear(graph, f.down, s_.sharedActivation,
-           routes ? rowsOf(s_.sharedOut, tile.first, layout_.hiddenSize) : s_.branch, rows, act, act);
-    if (withLatent && !together) addLatentDown(graph,f,tile);
+    linear(graph, f.down, s_.sharedActivation, rowsOf(s_.sharedOut, tile.first, layout_.hiddenSize), rows, act, act);
+    if (withLatent && !together) addLatentDown(graph,f,tile,in);
   }
 
   // A tile's routes (its rows of the command's chosen experts and weights) and routed latent rows.
@@ -1767,10 +1477,10 @@ struct Target::Impl {
            command.tiles.count()==1 && store_.buffers(layer).addresses;
   }
 
-  void addRouting(CommandGraph &graph, const Hy4FfnWeights &f, const Tile &tile, bool latentDown = true,
-                  bool bias = false, uint32_t layer = 0) const {
+  void addRouting(CommandGraph &graph, const Hy4FfnWeights &f, const Tile &tile, const MetalBuffer &in, bool latentDown,
+                  bool bias, uint32_t layer) const {
     const uint32_t rows = tile.rows, topK = layout_.expertsPerToken;
-    linear(graph, f.router, s_.normed, s_.routerLogits, rows, act, "f32");
+    linear(graph, f.router, in, s_.routerLogits, rows, act, "f32");
     if (bias) {
       const Hy4RouteBiasParams b{rows, layout_.experts, topK, layout_.expertRoutedScale, expertBias()};
       graph.add("hy4_route_bias",
@@ -1778,7 +1488,7 @@ struct Target::Impl {
                  rowsOf(s_.routeWeights, tile.first, topK, f32Bytes), store_.buffers(layer).addresses,
                  rowsOf(s_.present, layer, layout_.experts, 4), rowsOf(s_.exactChosen, tile.first, topK, 4)},
                 b, {rows, 1, 1}, {layout_.experts, 1, 1});
-      if (latentDown) addLatentDown(graph, f, tile);
+      if (latentDown) addLatentDown(graph, f, tile, in);
       return;
     }
     const Hy4RouteParams p{rows, layout_.experts, topK, layout_.expertRoutedScale};
@@ -1786,117 +1496,166 @@ struct Target::Impl {
               {s_.routerLogits, f.routerBias, rowsOf(s_.chosen, tile.first, topK, 4),
                rowsOf(s_.routeWeights, tile.first, topK, f32Bytes)},
               p, {rows, 1, 1}, {layout_.experts, 1, 1});
-    if (latentDown) addLatentDown(graph, f, tile);
+    if (latentDown) addLatentDown(graph, f, tile, in);
   }
 
   // A tile's routed latent rows (routed_down of its FFN input).
-  void addLatentDown(CommandGraph &graph, const Hy4FfnWeights &f, const Tile &tile) const {
-    linear(graph, f.routedDown, s_.normed, rowsOf(s_.latentRows, tile.first, layout_.expertIntermediateSize, 4), tile.rows,
+  void addLatentDown(CommandGraph &graph, const Hy4FfnWeights &f, const Tile &tile, const MetalBuffer &in) const {
+    linear(graph, f.routedDown, in, rowsOf(s_.latentRows, tile.first, layout_.expertIntermediateSize, 4), tile.rows,
            act, "f32");
   }
 
 
-#ifdef HY4_TAP
-  void capture(CommandGraph &graph,const Command &command,uint32_t layer,std::string_view name,
-               MetalBuffer buffer,uint32_t width) const {
-    const auto *path=std::getenv("HY4_CAPTURE_SPOTS");
-    const auto pos=command.chunk.sequences.front().committed;
-    const uint32_t n=command.chunk.rows;
-    if (!path) return;
-    if (std::getenv("HY4_WIDE_DIAG")) {
-        if (pos || n!=128 || n>tileRows_ || layer>1) return;
-    } else if (pos>8 || n>8) return;
-    if (layer>5 && name!="entry" && name!="ffn" && name!="latent" &&
-        name!="combined" && name!="choices" && name!="weights") return;
-    constexpr std::string_view stages[]={"entry","streams","norm","qnorm","rope","post","mid","ffn",
-                                         "absorbed","attend","gate","heads","cached",
-                                         "latent","weights","combined","choices"};
-    auto it=std::ranges::find(stages,name);
-    if (it==std::end(stages)) return;
-    uint32_t stage=uint32_t(it-std::begin(stages));
-    graph.host([=]{
-        auto file=std::fopen(path,"ab");
-        if (!file) throw std::runtime_error("cannot append stage tap");
-        const uint32_t hdr[]={layer,n,pos,stage,n*width,mixThreads(),affineKv()?8u:0u};
-        bool ok=buffer.contents() && buffer.sizeBytes()>=4ull*n*width &&
-                std::fwrite(hdr,4,7,file)==7 && std::fwrite(buffer.contents(),4,n*width,file)==n*width;
-        if (std::fclose(file) || !ok) throw std::runtime_error("short stage tap");
-    });
+  // Whether a tile's rows go on past `layer`'s K/V: in the last layer the tiles that give no hidden state stop there,
+  // which in a prompt are all without a request's last row.
+  bool goesOn(const Command &command,const Tile &tile,uint32_t layer) const {
+    return command.all || layer+1<layout_.layers ||
+        std::ranges::any_of(command.chunk.sequences,[&](const Sequence &seq) {
+          const uint32_t last=seq.rowBegin+seq.rows-1;
+          return last>=tile.first && last-tile.first<tile.rows;
+        });
   }
-#endif
+  // The rows of a command that route at `layer`: `count` from row `first` on, but for the `skipped` tiles among them.
+  struct RoutedRows final {
+    uint32_t first=0,count=0;
+    std::vector<Tile> skipped;
+    // Picks start at row `first`. Skipped rows have no picks.
+    std::span<uint32_t> picks(uint32_t *ids,uint32_t picks) const {
+      for (const Tile &tile:skipped)
+        std::fill_n(ids+uint64_t{tile.first-first}*picks,uint64_t{tile.rows}*picks,UINT32_MAX);
+      return {ids,uint64_t{count}*picks};
+    }
+  };
+  RoutedRows routedRows(const Command &command,uint32_t layer) const {
+    RoutedRows out{.first=command.chunk.rows,.count=0,.skipped={}};
+    for (uint32_t t=0;t<command.tiles.count();++t) {
+      const auto tile=command.tiles[t];
+      if (goesOn(command,tile,layer)) out.first=std::min(out.first,tile.first);
+      else if (out.first<tile.first) out.skipped.push_back(tile);
+    }
+    out.count=command.chunk.rows-out.first;
+    return out;
+  }
 
   void layerPass(CommandGraph &graph,const Command &command,uint32_t layer) {
     auto &w=weights_.layers[layer];
     auto &f=w.ffn;
-    // On the final tile s_.normed remains live. Routing can leave the
-    // independent shared MLP and latent projection for the read interval.
-    const bool beside=beside_ && !f.dense;
-    [[maybe_unused]] const auto hidden=layout_.hiddenSize;
+    // The tiles whose FFN input stays live after their routing (all, or the last) leave the independent shared MLP and
+    // latent projection for the read interval.
+    const bool whole=wholeFfn(command);
+    const auto deferred=[&](uint32_t t) {return !f.dense && (whole || t+1==command.tiles.count());};
+    // The BF16 panel of kv_b, unless every tile attends expanded keys and values (windowTiles).
+    const auto windowRun=windowTiles(command,w.attention,layer,false);
+    if (!command.chunk.decode && command.tiles[0].rows>32 && (windowRun.first || windowRun.end<command.tiles.count()))
+      unpackKV(graph,w.attention.kvB);
     const auto k=layout_.expertIntermediateSize, picks=layout_.expertsPerToken;
+    const auto feed=[&](uint32_t t) {
+      const auto tile=command.tiles[t];
+      current_=streams(command,tile);
+      const auto in=ffnInput(command,tile);
+      mixNorm(graph,w.ffnHyper,2*HY4_STREAMS,tile,w.postAttentionNorm,in);
+      if (f.dense) {
+        addDense(graph,f,in,tile.rows);
+        finishBranch(graph,tile,f.postNorm);
+      } else {
+        if (!deferred(t)) addShared(graph,f,tile,in);
+        addRouting(graph,f,tile,in,!deferred(t),biased(command,layer),layer);
+      }
+    };
     for (uint32_t t=0;t<command.tiles.count();++t) {
       auto tile=command.tiles[t];
       current_=streams(command,tile);
-      HY4_CHECK("entry",current_,hidden*HY4_STREAMS);
-      // HOST 1b (i): after a dense layer no host step waits for this layer's rows; one of its own does.
-      if (w.tokenHistory && !t && command.chunk.decode && historyAhead() && layer &&
+      // After a dense layer no host step waits for this layer's rows; one of its own does (forward
+      // itself, where a pass starts here).
+      if (w.tokenHistory && !t && layer>command.firstLayer &&
           (layer!=firstHistoryLayer() || historyFirstAhead()) &&
           weights_.layers[layer-1].ffn.dense)
-        graph.host([this,layer]{awaitHistory(layer);});
+        graph.host([this,layer,decode=command.chunk.decode]{awaitHistory(layer,decode);});
       if (w.tokenHistory) addTokenHistory(graph,command,tile,*w.tokenHistory,layer);
-      HY4_CHECK("streams",current_,hidden*HY4_STREAMS);
-      mixNorm(graph,w.attentionHyper,2*HY4_STREAMS,tile,w.inputNorm,s_.x,s_.normed);
-      HY4_CHECK("post",post(tile),HY4_STREAMS);
-      HY4_CHECK("norm",s_.normed,hidden);
-      addAttention(graph,command,tile,w.attention,layer);
-      finishBranch(graph,command,tile,layer,"attention",w.attention.postNorm);
-      HY4_CHECK("mid",current_,hidden*HY4_STREAMS);
-      mixNorm(graph,w.ffnHyper,2*HY4_STREAMS,tile,w.postAttentionNorm,s_.x,s_.normed);
-      HY4_CHECK("ffn",s_.normed,hidden);
-      if (f.dense) {
-        addDense(graph,f,tile.rows);
-        finishBranch(graph,command,tile,layer,"dense",f.postNorm);
-      } else {
-        bool defer=beside && t+1==command.tiles.count();
-        if (!defer) addShared(graph,f,tile,true);
-        addRouting(graph,f,tile,!defer,biased(command,layer),layer);
-      }
+      mixNorm(graph,w.attentionHyper,2*HY4_STREAMS,tile,w.inputNorm,s_.normed);
+      const bool on=goesOn(command,tile,layer);
+      addAttention(graph,command,tile,w.attention,layer,false,!on);
+      if (!on) continue;
+      finishBranch(graph,tile,w.attention.postNorm);
+      if (!whole) feed(t);
     }
+    if (whole) for (uint32_t t=0;t<command.tiles.count();++t)
+      if (goesOn(command,command.tiles[t],layer)) feed(t);
     if (f.dense) return;
 
     // Predict the next router from this layer's streams with the next
-    // layer's own mix, normalization, bias and router. No KV writes.
+    // layer's own mix, normalization, bias and router. No KV writes. A
+    // decode forecasts its rows, a prompt chunk those that route there
+    // while they fit the forecast's buffers; more rows route nearly every
+    // expert, which the store reads ahead without a forecast.
     const auto n=command.chunk.rows;
-    const bool cycle=n<=prefetch::ExpertStore::cycleRows;
-    // The last layer of a pass forecasts or reads ahead the next pass's
-    // first: the store keeps it for that pass and drops it for a decode.
-    const bool longChunk=promptAhead_ && !command.chunk.decode && layer+1<layout_.layers &&
-        uint64_t(n)*picks>=3ull*layout_.experts;
-    // The last tile's residual is still live. Optionally use its router
-    // nominations to filter the broad next-layer prompt scan. Nothing
-    // about the next strip or its future tokens is assumed known.
-    const bool filter=longChunk && promptRouter_;
-    const bool speculate=filter || (cycle && (command.chunk.decode?(ahead_ && command.chunk.forecast):promptAhead_) &&
-        command.tiles.count()==1 && layer+1<layout_.layers);
-    const uint32_t guessRows=filter?command.tiles[command.tiles.count()-1].rows:n;
+    const auto routed=routedRows(command,layer);
+    const bool cycle=n<=prefetch::ExpertStore::cycleRows, decodes=command.chunk.decode;
+    const bool ahead=!decodes && layer+1<layout_.layers;
+    const auto guessed=ahead ? routedRows(command,layer+1) : routed;
+    const bool speculate=decodes ? cycle && command.tiles.count()==1 &&
+                                       layer+1<layout_.layers
+                                 : ahead && guessed.count<=tileRows_;
     const auto wait=speculate && forecast_?++serial_:0;
-    auto predict=[&] {
+    // A prompt command whose tiles all stay live runs the products of the resident experts while the missing ones are
+    // read, in a second half of the load that does not hold the GPU up where the reads end in time.
+    std::vector<Tile> routing;
+    for (uint32_t t=0;t<command.tiles.count();++t)
+      if (goesOn(command,command.tiles[t],layer)) routing.push_back(command.tiles[t]);
+    const auto parts=whole && !decodes && !products_.hostGroups(n) ? products_.parts(layer,routing)
+                                                                            : std::nullopt;
+    auto predict=[&](const Tile &tile) {
       const auto &future=weights_.layers[layer+1];
-      mixNorm(graph,future.ffnHyper,2*HY4_STREAMS,Tile{0,0,guessRows},future.postAttentionNorm,s_.guessX,s_.guessNormed,true);
-      linear(graph,future.ffn.router,s_.guessNormed,s_.guessScores,guessRows,act,"f32");
-      graph.add("hy4_route",{s_.guessScores,future.ffn.routerBias,s_.guessIds,s_.guessWeights},
-                Hy4RouteParams{guessRows,layout_.experts,picks,layout_.expertRoutedScale},{guessRows,1,1},{layout_.experts,1,1});
+      const uint32_t at=tile.first-guessed.first;
+      const auto scores=rowsOf(s_.guessScores,at,layout_.experts,4);
+      mixNorm(graph,future.ffnHyper,2*HY4_STREAMS,Tile{0,0,tile.rows},future.postAttentionNorm,s_.guessNormed,true);
+      linear(graph,future.ffn.router,s_.guessNormed,scores,tile.rows,act,"f32");
+      graph.add("hy4_route",{scores,future.ffn.routerBias,rowsOf(s_.guessIds,at,picks,4),
+                             rowsOf(s_.guessWeights,at,picks,4)},
+                Hy4RouteParams{tile.rows,layout_.experts,picks,layout_.expertRoutedScale},{tile.rows,1,1},{layout_.experts,1,1});
     };
-    if (speculate && !wait) predict();
+    const auto forecast=[&] {
+      for (uint32_t t=0;t<command.tiles.count();++t) {
+        const auto tile=command.tiles[t];
+        if (!goesOn(command,tile,layer+1)) continue;
+        current_=streams(command,tile);
+        predict(tile);
+      }
+    };
+    if (speculate && !wait) forecast();
     // A held command executes only at a partial miss, after addShared.
     // It has no KV or TokenHistory writes. Only the original unweighted
     // resident slots survive into the exact target reduction.
-    auto held=runAhead_ && speculate && command.chunk.decode && products_.canSplit(layer,n)
+    auto held=speculate && decodes && products_.canSplit(layer,n)
         ?std::make_shared<metal::HeldBuffer>():nullptr;
     const uint32_t stepLayer=std::max(command.firstLayer,1u);
-    // HOST 1b (i): the next layer's TokenHistory rows, read since submit, are awaited at the end of this step.
-    const uint32_t historyNext=command.chunk.decode && historyAhead() && layer+1<layout_.layers &&
-        layout_.tokenHistory(layer+1) ? layer+1 : 0;
-    auto load=[this,layer,n,picks,speculate,wait,longChunk,held,guessRows,decode=command.chunk.decode,
+    // The next layer's TokenHistory rows, read since submit, are awaited at the end of this step.
+    const uint32_t historyNext=layer+1<layout_.layers && layout_.tokenHistory(layer+1) ? layer+1 : 0;
+    // Whether the forecast's rows are there to read.
+    const auto forecasted=[this,wait] {
+      if (!wait || forecast_.value()>=wait) return true;
+      const auto limit=AwakeClock::now()+std::chrono::seconds(2);
+      while (forecast_.value()<wait) {
+        if (AwakeClock::now()>=limit) return false;
+        std::this_thread::yield();
+      }
+      return true;
+    };
+    // Starts the reads of the next layer's experts. That is the store's work once the GPU goes on with this layer, and
+    // the end of the pass waits for it (settle()).
+    const bool reads=decodes ? speculate : ahead;
+    const auto readAhead=[this,layer,guessed,picks,speculate,forecasted] {
+      if (!speculate) store_.readAhead(layer+1);
+      else if (forecasted()) store_.readAhead(layer+1,guessed.picks(contents<uint32_t>(s_.guessIds),picks),
+                                              {contents<float>(s_.guessWeights),guessed.count*picks});
+    };
+    std::function<void()> then;
+    if (reads) then=[this,readAhead] {
+      if (!naming_.load()) return;
+      struct Done {std::atomic<bool> &busy; ~Done() {busy.store(false);}} done{naming_};
+      readAhead();
+    };
+    auto load=[this,layer,n,picks,routed,held,parts,reads,readAhead,decode=command.chunk.decode,
                 boundary=command.chunk.newPrompt,warm=command.chunk.warmup,stepLayer,historyNext,bias=biased(command,layer)]{
       if (layer==stepLayer) store_.beginStep(decode,boundary,n,warm,stepLayer);
       if (bias) {
@@ -1915,32 +1674,14 @@ struct Target::Impl {
           biasTotals.changedRows+=changed>0;
         }
       }
-#ifdef HY4_TAP
-      if (!std::getenv("HY4_WIDE_DIAG")) {
-        if (!fullPrecision() || n>8 || !std::getenv("HY4_CAPTURE_ROUTES")) throw std::runtime_error("tap only supports narrow FP32");
-        auto file=std::fopen(std::getenv("HY4_CAPTURE_ROUTES"),"ab");
-        if (!file) throw std::runtime_error("cannot append route tap");
-        uint32_t rec[]={layer,n*picks,n*layout_.hiddenSize};
-        bool ok=std::fwrite(rec,4,3,file)==3 && std::fwrite(s_.chosen.contents(),4,rec[1],file)==rec[1] &&
-                std::fwrite(s_.normed.contents(),4,rec[2],file)==rec[2];
-        if (std::fclose(file) || !ok) throw std::runtime_error("short route tap");
-      }
-#endif
-      auto selected=std::span(contents<uint32_t>(s_.chosen),n*picks);
-      auto name=[&](bool sure) {
-        if (wait && forecast_.value()<wait) {
-          const auto limit=AwakeClock::now()+std::chrono::seconds(2);
-          while (forecast_.value()<wait) {
-            if (AwakeClock::now()>=limit) throw std::runtime_error("forecast signal timed out");
-            std::this_thread::yield();
-          }
-        }
-        store_.predict(layer+1,{contents<uint32_t>(s_.guessIds),guessRows*picks},
-                       {contents<float>(s_.guessWeights),guessRows*picks},
-                       {contents<float>(s_.guessScores),guessRows*layout_.experts},
-                       {contents<float>(weights_.layers[layer+1].ffn.routerBias),layout_.experts},sure);
+      auto selected=routed.picks(contents<uint32_t>(s_.chosen)+routed.first*picks,picks);
+      // A reply's layer that waits for its own experts starts the next one's reads meanwhile.
+      bool named=false,ran=false;
+      std::function<void()> meanwhile;
+      if (reads && decode) meanwhile=[&] {
+        readAhead();
+        named=true;
       };
-      bool ran=false;
       if (held) {
         auto *early=contents<uint32_t>(s_.earlyIds);
         auto *late=contents<uint32_t>(s_.lateIds);
@@ -1951,7 +1692,7 @@ struct Target::Impl {
             auto e=selected[j];
             early[j]=e<layout_.experts && address[e]?e:UINT32_MAX;
           }
-          // STALL: a wide split part groups on the host like the missing part.
+          // A wide split part groups on the host like the missing part.
           if (products_.hostSplitGroups(layer,n)) products_.groupRoutes(store_,layer,{early,selected.size()});
           // If the encoder hasn't reached this layer yet, use the normal
           // product. No held buffer can commit after this callback.
@@ -1963,32 +1704,42 @@ struct Target::Impl {
             std::this_thread::yield();
           }
           for (size_t j=0;j<selected.size();++j) if (early[j]!=UINT32_MAX) late[j]=UINT32_MAX;
-          name(true);
           ran=true;
-        });
+        },meanwhile);
         if (!ran) held->discard();
         selected={late,selected.size()};
-      } else store_.route(layer,selected);
+      } else if (parts) {
+        store_.routeBegin(layer,selected);
+        products_.divide(store_,layer,*parts,contents<uint32_t>(s_.chosen));
+        naming_.store(reads);
+        return;
+      } else store_.route(layer,selected,{},meanwhile);
       if (products_.hostGroups(n)) products_.groupRoutes(store_,layer,selected);
-      if (speculate && !ran) name(false);
-      if (longChunk && !speculate) store_.readBlockAhead(layer+1);
-      if (historyNext) awaitHistory(historyNext);
+      if (historyNext) awaitHistory(historyNext,decode);
+      naming_.store(reads && !named);
     };
     std::function<void(const metal::HostStepTiming &)> timed;
     if (store_.ledger) timed=[this,layer](const auto &t){store_.annotate(layer,t);};
-    const auto mode=cycle && awake_?metal::HostStepGpu::Awake:metal::HostStepGpu::Idle;
-    if (beside || wait) {
+    const auto mode=(cycle || whole)?metal::HostStepGpu::Awake:metal::HostStepGpu::Idle;
+    {
       auto writes=store_.writes();
       if (products_.hostGroups(n)) writes.push_back(products_.routeGroups());
       if (held) { writes.push_back(s_.earlyIds); writes.push_back(s_.lateIds); }
-      graph.host(load,timed,mode,{},[&] {
+      if (parts) {
+        writes.push_back(store_.loadAddresses());
+        for (auto &table:products_.divided()) writes.push_back(table);
+      }
+      graph.host(load,timed,mode,then,[&] {
         if (wait) {
-          predict();
+          forecast();
           graph.besideSignal(forecast_,wait);
         }
-        if (beside) addShared(graph,f,command.tiles[command.tiles.count()-1],true,true);
+        for (uint32_t t=0;t<command.tiles.count();++t) {
+          const auto tile=command.tiles[t];
+          if (deferred(t) && goesOn(command,tile,layer)) addShared(graph,f,tile,ffnInput(command,tile),true);
+        }
       },std::move(writes));
-    } else graph.host(load,timed,mode);
+    }
     if (held) graph.held(held,[&] {
       const auto tile=command.tiles[0];
       products_.experts(graph,store_,layer,s_.earlyIds,s_.routeWeights,s_.latentRows,
@@ -2001,398 +1752,175 @@ struct Target::Impl {
       hyperPost(graph,s_.aheadStreams,s_.branch,tile);
       const auto original=current_;
       current_=s_.aheadStreams;
-      predict();
+      predict(tile);
       current_=original;
     });
-    for (uint32_t t=0;t<command.tiles.count();++t) {
-      auto tile=command.tiles[t];
+    const auto products=[&](bool late) {
+      for (uint32_t t=0;t<routing.size();++t)
+        products_.partProducts(graph,store_,layer,*parts,t,late,rowsOf(s_.latentRows,routing[t].first,k,4));
+    };
+    if (parts) {
+      products(false);
+      graph.host([this,layer,historyNext] {
+        store_.routeEnd(layer);
+        if (historyNext) awaitHistory(historyNext,false);
+      },timed,metal::HostStepGpu::Early);
+      products(true);
+    }
+    // The products of both parts stay in the product buffer until their sums: those of every tile come before the first
+    // projection, which works in the same memory.
+    const auto chosen=[&](const Tile &tile) {return rowsOf(s_.chosen,tile.first,picks,4);};
+    const auto weights=[&](const Tile &tile) {return rowsOf(s_.routeWeights,tile.first,picks,4);};
+    const auto combined=[&](const Tile &tile) {return parts ? rowsOf(s_.combined,tile.first,k,4) : s_.combined;};
+    if (parts) for (uint32_t t=0;t<routing.size();++t)
+      products_.partSums(graph,store_,layer,*parts,t,chosen(routing[t]),weights(routing[t]),combined(routing[t]));
+    for (uint32_t t=0;t<routing.size();++t) {
+      const auto tile=routing[t];
       current_=streams(command,tile);
-#ifdef HY4_TAP
-      HY4_CHECK("latent",s_.latentRows,k);
-      HY4_CHECK("weights",s_.routeWeights,picks);
-      HY4_CHECK("choices",s_.chosen,picks);
-#endif
-      products_.experts(graph,store_,layer,held?s_.lateIds:rowsOf(s_.chosen,tile.first,picks,4),
-                        rowsOf(s_.routeWeights,tile.first,picks,4),rowsOf(s_.latentRows,tile.first,k,4),
-                        s_.combined,tile.rows,products_.hostGroups(n),{},
-                        held?s_.earlySlots:MetalBuffer{});
-      HY4_CHECK("combined",s_.combined,k);
-      linear(graph,f.routedUp,s_.combined,s_.routed,tile.rows,"f32",act);
-      finishBranch(graph,command,tile,layer,"routed",f.postNorm,true);
+      if (!parts) products_.experts(graph,store_,layer,held?s_.lateIds:chosen(tile),weights(tile),
+                                    rowsOf(s_.latentRows,tile.first,k,4),s_.combined,tile.rows,products_.hostGroups(n),{},
+                                    held?s_.earlySlots:MetalBuffer{});
+      linear(graph,f.routedUp,combined(tile),s_.routed,tile.rows,"f32",act);
+      finishBranch(graph,tile,f.postNorm,true);
     }
   }
 
-  // gather (HY4_DRAFT_EMBED default on: a batched draft's rows): the block gather below at any row count and stream
-  // count, each distinct 128-token block decoded once (p1_embed_column) and every row selected from it
-  // (p1_embed_select: p1_embed_row's sum, in its order).
-  void embed(CommandGraph &graph,const MetalBuffer &ids,const MetalBuffer &dst,uint32_t rows,uint32_t streams,
-             bool gather=false) {
+  // The embeddings of `ids`, each row in `streams` streams of dst.
+  void embed(CommandGraph &graph,const MetalBuffer &ids,const MetalBuffer &dst,uint32_t rows,uint32_t streams) const {
     const auto &w=*weights_.embedding.encoded;
     const auto &a=*w.matrix;
-    if (p1Arithmetic()) {
-      // Reuse a product buffer before the layer loop. The two passes
-      // handle the same columns at any chunk size, with no extra claim.
-      uint32_t capacity=s_.output.sizeBytes()/(4ull*a.blockIn*a.in);
-      if (!capacity || a.blockIn!=128 || a.in%a.blockIn)
-        throw std::invalid_argument("P1i embedding geometry");
-      const std::array<uint32_t,6> p{a.in,a.out,a.n,a.mult,a.mask,streams};
-      if (((gather && rows<=slot_.capacity) || (gatherFrom_ && rows>=gatherFrom_ && streams==HY4_STREAMS)) &&
-          a.blockOut==a.blockIn) {
-        // Only host-submitted token IDs are available before submission.
-        // The column transform depends on the embedding block alone.
-        // Group the input, materialize each block once, then scatter rows
-        // directly into the streams in their original request order.
-        using Select=std::array<uint32_t,4>;
-        auto *tokens=contents<uint32_t>(ids);
-        auto *blocks=tokens+slot_.capacity;
-        const uint32_t selections=2*slot_.capacity*4;
-        auto *pick=reinterpret_cast<Select *>(tokens+slot_.capacity*2);
-        for (uint32_t j=0;j<rows;++j) {
-          if (tokens[j]>=a.out) throw std::invalid_argument("invalid embedding ID");
-          pick[j]={tokens[j]/a.blockOut,tokens[j],j,0};
-        }
-        std::sort(pick,pick+rows);
-        for (uint32_t first=0,b=0;first<rows;) {
-          uint32_t start=b,end=first;
-          while (end<rows && b-start<capacity) {
-            const uint32_t block=pick[end][0];
-            blocks[b]=pick[end][1];
-            do pick[end++][3]=b-start; while (end<rows && pick[end][0]==block);
-            ++b;
-          }
-          graph.add("p1_embed_column",{view(ids,4ull*(slot_.capacity+start)),w.tiles,s_.output},p,
-                    {a.in/a.blockIn,a.blockIn,b-start},{a.blockIn,1,1});
-          graph.add("p1_embed_select",{view(ids,selections+sizeof(Select)*first),s_.output,w.suh,w.svh,dst},p,
-                    {a.in/a.blockIn,end-first,1},{a.blockIn,1,1});
-          first=end;
-        }
-        return;
-      }
-      for (uint32_t j=0;j<rows;j+=capacity) {
-        uint32_t r=std::min(rows-j,capacity);
-        auto sel=view(ids,j*4ull);
-        graph.add("p1_embed_column",{sel,w.tiles,s_.output},p,
-                  {a.in/a.blockIn,a.blockIn,r},{a.blockIn,1,1});
-        graph.add("p1_embed_row",{sel,s_.output,w.suh,w.svh,rowsOf(dst,j,a.in*streams)},p,
-                  {a.in/a.blockIn,r,1},{a.blockIn,1,1});
-      }
-      return;
-    }
-    graph.add("f4s_embed",{ids,w.tiles,w.suh,w.svh,dst},
+    graph.add("hy4_embed",{ids,w.tiles,w.suh,w.svh,dst},
               std::array<uint32_t,6>{a.in,a.out,a.n,a.mult,a.mask,streams},
               {a.in/a.blockIn,rows,1},{a.blockIn,1,1});
   }
 
-  // DFly2 reads the selected target layers. Its local keys are in the
-  // uncommitted tail of those pages, overwritten by the verifier.
-  void draft(CommandGraph &graph,const kv::PageStorage &kv,const Sequence &seq,
-             uint32_t anchor,const MetalBuffer &previous,const MetalBuffer &predictions,
-             const MetalBuffer &logits,bool retainDraftLogits) {
-    // The cap applies to committed keys only. All causal rows from this
-    // proposal block remain visible. Keep absolute positions and KV writes.
-    // Sharing takes precedence over the independent recency experiment
-    // (including any trial window requested by the online chooser).
-    const uint32_t width=seq.draftLists ? 0 : model::StepCosts::draftWindow();
-    const uint32_t draftBegin=width && width<seq.committed ? seq.committed-width : 0;
-    const auto mode=draftMode(backend_.capabilities());
-    const auto &d=weights_.draft;
-    uint32_t n=seq.rows,h=layout_.hiddenSize;
-    if (n<2 || n>d.block || n>SPLASH_TARGET_VERIFY_ROWS || n>tileRows_ ||
-        predictions.sizeBytes()<8ull*(n-1) ||
-        (retainDraftLogits && logits.sizeBytes()<4ull*layout_.vocabularySize*(n-1)))
-        throw std::invalid_argument("DFly2 rows");
-    auto *ids=contents<uint32_t>(slot_.embedRows);
-    ids[0]=anchor;
-    std::fill_n(ids+1,n-1,d.mask);
-    const float eps=layout_.normEps;
-    auto add=[&](MetalBuffer a,MetalBuffer b,MetalBuffer dst,uint32_t rows) {
-        graph.add("hy4_add",{a,b,dst},Hy4AddParams{rows,h,0,0},{ceilDiv(h/4,kThreads),rows,1});
+  // A gated feed-forward block of whole matrices: the rows of `input` into s_.x. Gate and up fill a plane each.
+  void feedForward(CommandGraph &graph, const Hy4FfnWeights &f, const MetalBuffer &input, uint32_t rows) const {
+    const uint32_t width = f.gate.outputs;
+    linear(graph, f.gate, input, s_.denseGateUp, rows, act, act);
+    linear(graph, f.up, input, rowsOf(s_.denseGateUp, rows, width), rows, act, act);
+    graph.add("hy4_swiglu", {s_.denseGateUp, s_.denseActivation}, Hy4SwigluParams{rows, width, width, rows * width},
+              {ceilDiv(width, kThreads), rows, 1});
+    linear(graph, f.down, s_.denseActivation, s_.x, rows, act, act);
+  }
+
+  // One drafter pass (DFly2) for up to kLanes requests, longest block first: each lane's anchor and its mask tokens behind
+  // the committed tokens. The layers read the selected target layers' keys; their own lie in the uncommitted tail of
+  // those pages, which the verifier overwrites. Proposal j of lane k and the logit of its chance to be taken go to
+  // proposals[k][j].
+  // The layers run every row once. A proposal then needs its row's hidden state corrected by the proposal before it, so
+  // proposals are made step by step, the lanes together. The correction moves the winner little: one look at all rows
+  // before it (draft_sketch) finds each row's best panels of the vocabulary, and a step scores the corrected row against
+  // those alone (draft_gather).
+  void draft(CommandGraph &graph, const kv::PageStorage &kv, std::span<const DraftLane> lanes, const MetalBuffer &proposals) {
+    const auto &d = weights_.draft;
+    const uint32_t h = layout_.hiddenSize, count = uint32_t(lanes.size()), most = d.block - 1;
+    const float eps = layout_.normEps;
+    if (!count || count > kLanes || proposals.sizeBytes() < uint64_t{count} * most * 8)
+      throw std::invalid_argument("DFly2 lanes");
+    std::vector<Sequence> sequences;
+    uint32_t total = 0;
+    for (const DraftLane &lane : lanes) {
+      Sequence q = lane.window;
+      if (q.rows < 2 || q.rows > d.block || (total && q.rows > sequences.back().rows)) throw std::invalid_argument("DFly2 rows");
+      q.rowBegin = total;
+      total += q.rows;
+      sequences.push_back(q);
+    }
+    const uint32_t made = total - count;
+    auto *info = contents<Hy4RowInfo>(draft_.rows);
+    auto *positions = contents<uint32_t>(draft_.positions);
+    auto *laneRows = contents<SplashLaneRows>(draft_.lanes);
+    auto *ids = contents<uint32_t>(draft_.embedRows);
+    for (uint32_t k = 0; k < kLanes; ++k)
+      laneRows[k] = k < count ? SplashLaneRows{sequences[k].rowBegin, sequences[k].rows} : SplashLaneRows{0, 0};
+    for (uint32_t k = 0; k < count; ++k) {
+      const Sequence &q = sequences[k];
+      // Row j of a block sees the committed keys and the block's rows up to itself.
+      for (uint32_t j = 0; j < q.rows; ++j) {
+        info[q.rowBegin + j] = {q.committed + j, q.committed + j, q.committed, q.committed, (2u << j) - 1, k, 0, 0};
+        positions[q.rowBegin + j] = q.committed + j;
+      }
+      ids[k] = lanes[k].anchor;
+      std::memcpy(contents<uint8_t>(draftPrevious_) + uint64_t{k} * h * activationBytes(), lanes[k].previous.contents(),
+                  h * activationBytes());
+    }
+    ids[count] = d.mask;
+    // The rows that make proposals, step by step: the lanes still drafting at a step are the first ones.
+    auto *rows = contents<uint32_t>(draftRows_);
+    auto *draws = contents<Hy4Draw>(draftDraws_);
+    std::array<uint32_t, SPLASH_TARGET_VERIFY_ROWS> live{};
+    for (uint32_t j = 0, at = 0; j < most; ++j)
+      for (uint32_t k = 0; k < count; ++k)
+        if (const Sequence &q = sequences[k]; q.rows > j + 1) {
+          draws[at] = lanes[k].draw;
+          draws[at].at = q.committed + 1 + j;
+          rows[at++] = q.rowBegin + 1 + j;
+          ++live[j];
+        }
+
+    embed(graph, draft_.embedRows, s_.guessNormed, count + 1, 1);
+    norm(graph, s_.guessNormed, s_.guessX, d.eNorm, count, h, eps, 0, 2 * h);
+    norm(graph, draftPrevious_, rowsOf(s_.guessX, 1, h), d.hNorm, count, h, eps, 0, 2 * h);
+    linear(graph, d.fusion, s_.guessX, s_.x, count, act, act);
+    const MetalBuffer &x = draft_.streams;
+    graph.add("draft_spread", {s_.guessNormed, s_.x, d.gate, draft_.rows, x}, std::array<uint32_t, 2>{h / 4, count},
+              {ceilDiv(h / 4, kThreads), total, 1});
+    const Chunk chunk{sequences, total, true};
+    const Command command{chunk, draft_, kv, {total, tileRows_, stripRows_}};
+    const auto add = [&](const MetalBuffer &a, const MetalBuffer &b) {
+      graph.add("hy4_add", {a, b, x}, Hy4AddParams{total, h, 0, 0}, {ceilDiv(h / 4, kThreads), total, 1});
     };
-    auto swiglu=[&](const Hy4FfnWeights &f,MetalBuffer input,uint32_t rows) {
-        auto width=f.gate.outputs;
-        linear(graph,f.gate,input,s_.denseGateUp,rows,act,act,0,2*width,0);
-        linear(graph,f.up,input,s_.denseGateUp,rows,act,act,0,2*width,width);
-        Hy4SwigluParams p{rows,width,2*width,0.f};
-        graph.add("hy4_swiglu",{s_.denseGateUp,s_.denseActivation},p,{ceilDiv(width,kThreads),rows,1});
-        linear(graph,f.down,s_.denseActivation,s_.x,rows,act,act);
-    };
-    graph.add("hy4_dfly_rows",{slot_.rows,slot_.positions,slot_.lanes},
-              Hy4AddParams{seq.committed,n,0,0},{1,1,1},{32,1,1});
-    auto x=slot_.streams;
-    // DFly has exactly one anchor and n-1 identical masks. Construct the
-    // mask once and let the existing row transform replicate it. Keep the
-    // unmodified anchor for the first hidden correction.
-    const bool draftFast = p1Arithmetic() && fullPrecision() && draftKernels_.reuseMask;
-    if (draftFast && n > 2) {
-        embed(graph,slot_.embedRows,x,1,1);
-        embed(graph,view(slot_.embedRows,4),rowsOf(x,1,h),1,n-1);
-        const uint64_t bytes=uint64_t(h)*activationBytes();
-        const StateCodecParams p{bytes,bytes,0,uint32_t(bytes/16),0};
-        graph.add("state_copy",{x,s_.guessNormed},p,
-                  {ceilDiv(p.threads_per_layer,kThreads),1,1},{kThreads,1,1});
-    } else {
-        embed(graph,slot_.embedRows,x,n,1);
-        embed(graph,slot_.embedRows,s_.guessNormed,1,1);
+    for (const auto &layer : d.layers) {
+      norm(graph, x, s_.normed, layer.inputNorm, total, h, eps);
+      addAttention(graph, command, {0, 0, total}, layer.attention, layer.target, true);
+      norm(graph, s_.x, s_.branch, layer.attention.postNorm, total, h, eps);
+      add(x, s_.branch);
+      norm(graph, x, s_.normed, layer.postNorm, total, h, eps);
+      feedForward(graph, layer.mlp, s_.normed, total);
+      add(x, s_.x);
     }
-    auto right=rowsOf(s_.guessX,1,h);
-    norm(graph,x,s_.guessX,d.eNorm,1,h,eps);
-    norm(graph,previous,right,d.hNorm,1,h,eps);
-    linear(graph,d.fusion,s_.guessX,s_.x,1,act,act);
-    graph.add("hy4_gated_add",{x,s_.x,d.gate,x},Hy4AddParams{1,h,0,0},{ceilDiv(h/4,kThreads),1,1});
-    Chunk chunk{{&seq,1},n,true};
-    Command command{chunk,slot_,kv,{n,tileRows_,stripRows_}};
-    for (auto &layer:d.layers) {
-        norm(graph,x,s_.normed,layer.inputNorm,n,h,eps);
-        addAttention(graph,command,{0,0,n},layer.attention,layer.target,true,draftBegin);
-        norm(graph,s_.x,s_.branch,layer.attention.postNorm,n,h,layout_.normEps);
-        add(x,s_.branch,x,n);
-        norm(graph,x,s_.normed,layer.postNorm,n,h,eps);
-        swiglu(layer.mlp,s_.normed,n);
-        add(x,s_.x,x,n);
-    }
-    norm(graph,rowsOf(x,1,h),s_.headNormed,d.finalNorm,n-1,h,eps);
-    // Experimental DFly2-only shortlist. A zero limit preserves the full path.
-    constexpr uint32_t panels=944,stride=4724;
-    constexpr uint32_t counters=5*stride*4,winnerOffset=counters+24*4;
-    const char *setting=std::getenv("HY4_DRAFT_SHORTLIST");
-    const char *units=std::getenv("HY4_DRAFT_SHORTLIST_UNIT");
-    uint32_t keep=0,unit=1;
-    if (!retainDraftLogits && setting && *setting && std::string_view(setting)!="0" && n>2) {
-        if (units && *units && std::string_view(units)!="1") {
-            if (std::string_view(units)=="32") unit=32;
-            else if (std::string_view(units)=="128") unit=128;
-            else throw std::invalid_argument("DFly shortlist ranking unit");
-        }
-        for(uint32_t k:{8u,16u,32u,64u,128u,256u,288u,352u,512u,1024u,2048u,4096u,8192u})
-            if(std::to_string(k)==setting)keep=k;
-        if (!keep || keep>layout_.vocabularySize/unit)
-            throw std::invalid_argument("DFly shortlist size");
-        if (!p1Arithmetic() || !fullPrecision() || n>6 || h!=3072 ||
-            layout_.vocabularySize!=128*panels || !weights_.lmHead.encoded ||
-            weights_.lmHead.encoded->matrix->blockOut!=128 ||
-            weights_.lmHead.encoded->matrix->n!=64 ||
-            logits.sizeBytes()<4ull*(n-1)*layout_.vocabularySize ||
-            s_.output.sizeBytes()<4ull*h*128 || s_.normed.sizeBytes()<winnerOffset+panels*8)
-            throw std::invalid_argument("DFly shortlist requires F4s P1 and block logits");
-        const auto &w=*weights_.lmHead.encoded;
-        const auto &a=*w.matrix;
-        constexpr uint32_t chunk[]{0,3072,1536,1024,1024,768};
-        graph.add("trunk/draft_batch_"+std::to_string(n-1),
-                  {s_.headNormed,w.tiles,w.suh,w.svh,logits,s_.denseActivation,s_.queryNormed},
-                  std::array<uint32_t,8>{h,a.out,h,1,chunk[n-1],4,unit,n-1},
-                  {panels,1,1},{256,1,1});
-        graph.specialize(std::array<uint32_t,4>{a.rateCode(),a.mult,a.mask,a.blockOut});
-        graph.add("trunk/draft_pick",{logits,s_.normed},
-                  std::array<uint32_t,4>{a.out,keep,unit,stride},{n-1,1,1},{1024,1,1});
-    }
-    for (uint32_t j=0;j<n-1;++j) {
-        auto hj=rowsOf(s_.headNormed,j,h);
-        norm(graph,hj,s_.guessX,d.hiddenNorm,1,h,eps);
-        norm(graph,s_.guessNormed,right,d.embedNorm,1,h,eps);
-        swiglu(d.correction,s_.guessX,1);
-        add(hj,s_.x,s_.x,1);
-        if (keep) {
-            const auto &w=*weights_.lmHead.encoded;
-            const auto &a=*w.matrix;
-            const auto &e=*weights_.embedding.encoded;
-            const auto &b=*e.matrix;
-            auto list=view(s_.normed,4*stride*j,4*stride);
-            auto winners=view(s_.normed,winnerOffset,8*panels);
-            const bool more=j+2<n;
-            graph.add("trunk/draft_gather",
-                      {s_.x,w.tiles,w.suh,w.svh,logits,s_.denseActivation,s_.queryNormed,list,winners},
-                      std::array<uint32_t,8>{h,a.out,h,1,h,4,unit,1},
-                      {std::min(panels,keep),1,1},{256,1,1});
-            graph.specialize(std::array<uint32_t,4>{a.rateCode(),a.mult,a.mask,a.blockOut});
-            graph.add("draft_feedback",{list,winners,view(predictions,8ull*j,8),e.tiles,e.suh,e.svh,
-                                         s_.output,s_.guessNormed,view(s_.normed,counters,96)},
-                      std::array<uint32_t,6>{b.in,b.out,b.n,b.mult,b.mask,uint32_t(more)},
-                      {more?24u:1u,more?128u:1u,1},{128,1,1});
-            if (usesConfidence(mode))
-                linear(graph,d.confidence,s_.x,view(predictions,8ull*j+4,4),1,act,"f32");
-            continue;
-        }
-        // A serial check can retain each corrected projection until the
-        // host has measured its distribution. The verifier overwrites it.
-        auto scores=retainDraftLogits ? rowsOf(logits,j,layout_.vocabularySize,4) : logits;
-        linear(graph,weights_.lmHead,s_.x,scores,1,act,"f32");
-        auto id=view(predictions,8ull*j,8);
-        const uint32_t blocks=ceilDiv(layout_.vocabularySize,512);
-        if (draftFast && mode!=DraftMode::Full && uint64_t(blocks)*8<=s_.output.sizeBytes()) {
-            graph.add("hy4_best_blocks",{scores,s_.output},Hy4AddParams{1,layout_.vocabularySize,0,0},
-                      {blocks,1,1},{32,1,1});
-            graph.add("hy4_best_finish",{s_.output,id},Hy4AddParams{1,blocks,0,0},{1,1,1},{32,1,1});
-        } else {
-            graph.add(mode==DraftMode::Full?"hy4_argmax":"hy4_best_id",
-                      {scores,id},Hy4AddParams{1,layout_.vocabularySize,0,0},{1,1,1});
-        }
-        // The next correction reads only the first word (draft ID).
-        // Reuse the second word for the file's conditional confidence.
-        if (usesConfidence(mode))
-            linear(graph,d.confidence,s_.x,view(predictions,8ull*j+4,4),1,act,"f32");
-        if (j+2<n) embed(graph,id,s_.guessNormed,1,1);
+    graph.add("draft_norms", {x, draftRows_, d.finalNorm, d.hiddenNorm, s_.headNormed, s_.guessX}, eps, {made, 1, 1},
+              {h / 4, 1, 1});
+
+    const auto &e = *weights_.embedding.encoded;
+    const auto &table = *e.matrix;
+    const auto &head = *weights_.lmHead.encoded;
+    const auto &a = *head.matrix;
+    const uint32_t panels = a.out / 128, keep = std::min(kDraftPanels, panels);
+    const MetalBuffer &staged = s_.normed, &peaks = s_.branch, &lists = s_.queryNormed, &winners = s_.queryA;
+    graph.add("trunk/t_stage", {s_.headNormed, head.suh, staged}, {h / 128, made, 1}, {32, 1, 1});
+    graph.parameterAt(2, std::array<uint32_t, 8>{h, a.out, 0, 0, 0, 0, 0, made});
+    graph.specialize(a.constants());
+    const uint32_t tiles = ceilDiv(made, 8), tile = ceilDiv(made, tiles);
+    graph.add("trunk/draft_sketch_" + std::to_string(tile), {staged, head.tiles, head.svh, peaks, draftDraws_},
+              std::array<uint32_t, 4>{h, a.out, made, 0}, {panels, tiles, 1}, {256, 1, 1});
+    graph.specialize(a.constants());
+    graph.add("trunk/draft_pick", {peaks, lists}, std::array<uint32_t, 2>{panels, keep}, {made, 1, 1}, {1024, 1, 1});
+    for (uint32_t j = 0, at = 0; j < most && live[j]; at += live[j++]) {
+      norm(graph, s_.guessNormed, rowsOf(s_.guessX, 2 * at + 1, h), d.embedNorm, live[j], h, eps, 0, 2 * h);
+      feedForward(graph, d.correction, rowsOf(s_.guessX, 2 * at, h), live[j]);
+      graph.add("draft_correct", {rowsOf(s_.headNormed, at, h), s_.x, d.confidence.weights, d.confidence.bias, proposals},
+                std::array<uint32_t, 2>{j, most}, {live[j], 1, 1}, {h / 4, 1, 1});
+      graph.add("trunk/draft_gather",
+                {s_.x, head.tiles, head.suh, head.svh, s_.query, rowsOf(lists, at, keep, 4), winners,
+                 view(draftDraws_, at * sizeof(Hy4Draw))},
+                std::array<uint32_t, 8>{h, a.out, h, 1, h, 4, keep, 1}, {keep, live[j], 1}, {256, 1, 1});
+      graph.specialize(a.constants());
+      const bool more = j + 1 < most && live[j + 1];
+      graph.add("draft_feedback", {winners, proposals, e.tiles, e.suh, e.svh, s_.guessNormed},
+                std::array<uint32_t, 8>{table.in, table.out, table.n, table.mult, table.mask, keep, j, most},
+                {more ? table.in / table.blockIn : 1, live[j], 1}, {table.blockIn, 1, 1});
     }
   }
 
-  // DRAFT (HY4_DRAFT_BATCH=1): the DFly2 blocks of several lanes in one forward. Rows of all lanes go through
-  // the embedding, the drafter layers (each lane's rows tagged by the lane table: own positions, KV pages and
-  // index lists, as a target decode pass) and the final norm together; the slot-0 fusion and each correction
-  // step run all lanes that still have a proposal at that step as the rows of one product, so the correction
-  // and head weights are read once a step instead of once a lane. Per row the arithmetic is the one-lane
-  // draft's; only the row count of each product changes. Lanes are ordered by block length (longest first) so
-  // the lanes of a step are a prefix. Returns false, leaving the graph untouched, when the lanes cannot share
-  // one forward (then the caller drafts lane by lane).
-  bool draftBatch(CommandGraph &graph,const kv::PageStorage &kv,std::span<DraftLane> lanes,
-                  const MetalBuffer &logits,bool retain) {
-    const auto &d=weights_.draft;
-    const uint32_t h=layout_.hiddenSize,v=layout_.vocabularySize;
-    const uint32_t count=uint32_t(lanes.size());
-    if (count<2 || count>kLanes) return false;
-    if (const char *e=std::getenv("HY4_DRAFT_SHORTLIST"); e && *e && std::string_view(e)!="0") return false;
-    std::vector<uint32_t> order(count);
-    for (uint32_t k=0;k<count;++k) order[k]=k;
-    std::stable_sort(order.begin(),order.end(),[&](uint32_t a,uint32_t b) {
-      return lanes[a].window->rows>lanes[b].window->rows;
-    });
-    std::vector<Sequence> seqs;
-    seqs.reserve(count);
-    uint32_t total=0,proposals=0;
-    const bool lists=bool(lanes[0].window->draftLists);
-    const uint32_t dense=HY4_INDEX_LIST*HY4_INDEX_GROUP;
-    const bool useLists=lists && lanes[0].window->committed>dense;
-    for (uint32_t k=0;k<count;++k) {
-      const DraftLane &lane=lanes[order[k]];
-      Sequence q=*lane.window;
-      const uint32_t n=q.rows;
-      if (n<2 || n>d.block || n>SPLASH_TARGET_VERIFY_ROWS || lane.predictions.sizeBytes()<8ull*(n-1))
-        throw std::invalid_argument("DFly2 rows");
-      // One attention form for the whole forward: every lane shares or none does, all on the same side of the
-      // dense prefix, and no recency window (whose first key differs by lane).
-      if (bool(q.draftLists)!=lists || (lists && (q.committed>dense)!=useLists)) return false;
-      const uint32_t width=q.draftLists ? 0 : model::StepCosts::draftWindow();
-      if (width && width<q.committed) return false;
-      q.rowBegin=total;
-      total+=n;
-      proposals+=n-1;
-      seqs.push_back(q);
-    }
-    if (total>tileRows_ || 2*count>tileRows_ || (retain && logits.sizeBytes()<4ull*v*proposals) ||
-        logits.sizeBytes()<4ull*v*count)
-      return false;
-    const auto mode=draftMode(backend_.capabilities());
-    const float eps=layout_.normEps;
-    // Host inputs (the slot is idle: the previous pass and any earlier proposal have completed). Each row as
-    // hy4_dfly_rows writes it for one lane: position and slot anchor + j, keys before the anchor and the
-    // block's rows up to itself; the anchors' IDs again after the rows for the first correction's embedding.
-    auto *info=contents<Hy4RowInfo>(slot_.rows);
-    auto *positions=contents<uint32_t>(slot_.positions);
-    auto *ids=contents<uint32_t>(slot_.embedRows);
-    auto *laneRows=contents<SplashLaneRows>(slot_.lanes);
-    for (uint32_t k=0;k<count;++k) {
-      const Sequence &q=seqs[k];
-      const uint32_t anchor=uint32_t(q.committed);
-      for (uint32_t j=0;j<q.rows;++j) {
-        // lane: the row's sequence (HY4_DRAFT_LANES: lane-batched kernels pick its page table by it).
-        info[q.rowBegin+j]={anchor+j,anchor+j,anchor,anchor,(2u<<j)-1,k,0,0};
-        positions[q.rowBegin+j]=anchor+j;
-        ids[q.rowBegin+j]=j ? d.mask : lanes[order[k]].anchor;
-      }
-      ids[total+k]=lanes[order[k]].anchor;
-    }
-    for (uint32_t s=0;s<kLanes;++s)
-      laneRows[s]=s<count ? SplashLaneRows{seqs[s].rowBegin,seqs[s].rows} : SplashLaneRows{0,0};
-    auto add=[&](MetalBuffer a,MetalBuffer b,MetalBuffer dst,uint32_t rows) {
-      graph.add("hy4_add",{a,b,dst},Hy4AddParams{rows,h,0,0},{ceilDiv(h/4,kThreads),rows,1});
-    };
-    auto swiglu=[&](const Hy4FfnWeights &f,MetalBuffer input,uint32_t rows) {
-      auto width=f.gate.outputs;
-      linear(graph,f.gate,input,s_.denseGateUp,rows,act,act,0,2*width,0);
-      linear(graph,f.up,input,s_.denseGateUp,rows,act,act,0,2*width,width);
-      Hy4SwigluParams p{rows,width,2*width,0.f};
-      graph.add("hy4_swiglu",{s_.denseGateUp,s_.denseActivation},p,{ceilDiv(width,kThreads),rows,1});
-      linear(graph,f.down,s_.denseActivation,s_.x,rows,act,act);
-    };
-    auto x=slot_.streams;
-    if (draftEmbedForm && p1Arithmetic() && total+count<=slot_.capacity) {
-      // HY4_DRAFT_EMBED, default on: rows and anchors in one gather (rows past `total` of the streams are free
-      // scratch here), then the anchors' rows copied to the first correction's input.
-      embed(graph,slot_.embedRows,x,total+count,1,true);
-      const uint64_t bytes=uint64_t(h)*count*activationBytes();
-      const StateCodecParams p{bytes,bytes,0,uint32_t(bytes/16),0};
-      graph.add("state_copy",{rowsOf(x,total,h),s_.guessNormed},p,
-                {ceilDiv(p.threads_per_layer,kThreads),1,1},{kThreads,1,1});
-    } else {
-      embed(graph,slot_.embedRows,x,total,1);
-      embed(graph,view(slot_.embedRows,4ull*total),s_.guessNormed,count,1);
-    }
-    // Slot-0 fusion: lane k's [eNorm(anchor row), hNorm(previous)] is row k of guessX (2h wide).
-    for (uint32_t k=0;k<count;++k) {
-      norm(graph,rowsOf(x,seqs[k].rowBegin,h),rowsOf(s_.guessX,2*k,h),d.eNorm,1,h,eps);
-      norm(graph,lanes[order[k]].previous,rowsOf(s_.guessX,2*k+1,h),d.hNorm,1,h,eps);
-    }
-    linear(graph,d.fusion,s_.guessX,s_.x,count,act,act);
-    for (uint32_t k=0;k<count;++k) {
-      auto row=rowsOf(x,seqs[k].rowBegin,h);
-      graph.add("hy4_gated_add",{row,rowsOf(s_.x,k,h),d.gate,row},Hy4AddParams{1,h,0,0},{ceilDiv(h/4,kThreads),1,1});
-    }
-    Chunk chunk{seqs,total,true};
-    Command command{chunk,slot_,kv,{total,tileRows_,stripRows_}};
-    for (auto &layer:d.layers) {
-      norm(graph,x,s_.normed,layer.inputNorm,total,h,eps);
-      addAttention(graph,command,{0,0,total},layer.attention,layer.target,true,0);
-      norm(graph,s_.x,s_.branch,layer.attention.postNorm,total,h,layout_.normEps);
-      add(x,s_.branch,x,total);
-      norm(graph,x,s_.normed,layer.postNorm,total,h,eps);
-      swiglu(layer.mlp,s_.normed,total);
-      add(x,s_.x,x,total);
-    }
-    // Every row's final norm (the anchors' are unused); headNormed row = x row.
-    norm(graph,x,s_.headNormed,d.finalNorm,total,h,eps);
-    for (auto &lane:lanes) lane.logitRows.clear();
-    const uint32_t steps=seqs[0].rows-1;
-    const uint32_t blocks=ceilDiv(v,512);
-    const bool draftFast=p1Arithmetic() && fullPrecision() && draftKernels_.reuseMask;
-    for (uint32_t j=0,base=0;j<steps;++j) {
-      uint32_t live=0;
-      while (live<count && seqs[live].rows-1>j) ++live;
-      for (uint32_t k=0;k<live;++k)
-        norm(graph,rowsOf(s_.headNormed,seqs[k].rowBegin+1+j,h),rowsOf(s_.guessX,2*k,h),d.hiddenNorm,1,h,eps);
-      norm(graph,s_.guessNormed,rowsOf(s_.guessX,1,h),d.embedNorm,live,h,eps,0,2*h);
-      swiglu(d.correction,s_.guessX,live);
-      for (uint32_t k=0;k<live;++k) {
-        auto row=rowsOf(s_.x,k,h);
-        add(rowsOf(s_.headNormed,seqs[k].rowBegin+1+j,h),row,row,1);
-      }
-      auto scores=retain ? rowsOf(logits,base,v,4) : logits;
-      linear(graph,weights_.lmHead,s_.x,scores,live,act,"f32");
-      for (uint32_t k=0;k<live;++k) {
-        DraftLane &lane=lanes[order[k]];
-        if (retain) lane.logitRows.push_back(base+k);
-        auto rowScores=rowsOf(scores,k,v,4);
-        auto id=view(lane.predictions,8ull*j,8);
-        auto tmp=view(s_.output,8ull*blocks*k);
-        if (draftFast && mode!=DraftMode::Full && uint64_t(blocks)*8*count<=s_.output.sizeBytes()) {
-          graph.add("hy4_best_blocks",{rowScores,tmp},Hy4AddParams{1,v,0,0},{blocks,1,1},{32,1,1});
-          graph.add("hy4_best_finish",{tmp,id},Hy4AddParams{1,blocks,0,0},{1,1,1},{32,1,1});
-        } else {
-          graph.add(mode==DraftMode::Full?"hy4_argmax":"hy4_best_id",
-                    {rowScores,id},Hy4AddParams{1,v,0,0},{1,1,1});
-        }
-        if (usesConfidence(mode))
-          linear(graph,d.confidence,rowsOf(s_.x,k,h),view(lane.predictions,8ull*j+4,4),1,act,"f32");
-        if (j+2<seqs[k].rows) embed(graph,id,rowsOf(s_.guessNormed,k,h),1,1);
-      }
-      base+=live;
-    }
-    return true;
-  }
-
-  // Layers [first, end) of the chunk. A prompt command may run in passes
-  // (Splash's Runtime::prefillAsync): the first pass embeds its rows, the
-  // last collapses them into hidden and logits, and the rows' streams and
-  // inputs stay in prefill memory between passes.
-  void forward(CommandGraph &graph,const Chunk &chunk,const kv::PageStorage &kv,
-               const MetalBuffer &hidden,const MetalBuffer &logits,bool all,bool deferInputs=false,
+  // Layers [first, last) of the chunk, part by part (Target::parts): the inputs, the embedding and the first
+  // layers, then kPartLayers layers a part, the head with the last. A prompt command may run in passes (Splash's
+  // Runtime::prefillAsync): the first pass embeds its rows, the last collapses them into hidden and logits, and the
+  // rows' streams and inputs stay in prefill memory between passes.
+  static constexpr uint32_t kPartLayers=2;
+  std::function<bool(CommandGraph &)> parts(const Chunk &chunk,const kv::PageStorage &kv,
+               const MetalBuffer &hidden,const MetalBuffer &logits,bool all,
                uint32_t first=0,uint32_t last=UINT32_MAX) {
     const uint32_t stop=std::min(last,layout_.layers);
     if (first>=stop || (chunk.decode && (first || stop!=layout_.layers)))
@@ -2407,28 +1935,32 @@ struct Target::Impl {
         throw std::invalid_argument("Hy4 chunk interval");
       end+=seq.rows;
     }
-    auto h=layout_.hiddenSize,v=layout_.vocabularySize;
-    uint32_t count=all?chunk.rows:chunk.sequences.size();
-    if (end!=chunk.rows || hidden.sizeBytes()<uint64_t(activationBytes())*h*count || logits.sizeBytes()<4ull*v*count)
+    const uint32_t count=all?chunk.rows:chunk.sequences.size();
+    if (end!=chunk.rows || hidden.sizeBytes()<uint64_t(activationBytes())*layout_.hiddenSize*count ||
+        logits.sizeBytes()<4ull*layout_.vocabularySize*count)
       throw std::invalid_argument("Hy4 chunk storage");
-    Command command{chunk,slot,kv,{chunk.rows,tileRows_,stripRows_},first,stop};
-    if (!first) {
-#ifdef HY4_COMPARE_ROWS
-      check_.begin(chunk);
-#endif
-      if (!deferInputs) preparePrefill(command);
-      embed(graph,slot.embedRows,slot.streams,chunk.rows,HY4_STREAMS);
-    } else if (!chunk.decode) stageHistory(command);
-    const double encodeStart=prepTiming()?prepNow():0;
-    for (uint32_t i=first;i<stop;++i) layerPass(graph,command,i);
-    if (prepTiming() && !chunk.decode)
-      std::fprintf(stderr,"MEASURED prepare encode rows %u layers %u-%u ms %.3f\n",chunk.rows,first,stop,prepNow()-encodeStart);
-    if (stop!=layout_.layers) return;
+    const Command command{chunk,slot,kv,{chunk.rows,tileRows_,stripRows_},first,stop,all};
+    return [this,command,&hidden,&logits,all,first,stop,next=first](CommandGraph &graph) mutable {
+      if (next==stop) return false;
+      if (next==first) {
+        if (!first) {
+          preparePrefill(command);
+          embed(graph,command.slot.embedRows,command.slot.streams,command.chunk.rows,HY4_STREAMS);
+        } else if (weights_.layers[first].tokenHistory && weights_.layers[first-1].ffn.dense) awaitHistory(first,false);
+      }
+      for (const uint32_t end=std::min(next+kPartLayers,stop);next<end;++next) layerPass(graph,command,next);
+      if (next==stop && stop==layout_.layers) head(graph,command,hidden,logits,all);
+      return true;
+    };
+  }
+  // The rows' streams collapsed into hidden, and their logits: every row's, or each sequence's last.
+  void head(CommandGraph &graph,const Command &command,const MetalBuffer &hidden,const MetalBuffer &logits,bool all) {
+    const auto h=layout_.hiddenSize,v=layout_.vocabularySize;
     auto collapse=[&](uint32_t first,uint32_t rows,uint32_t output) {
       Tile tile{0,first,rows};
       current_=streams(command,tile);
       auto normed=rowsOf(hidden,output,h);
-      mixNorm(graph,weights_.head,HY4_STREAMS,tile,weights_.finalNorm,s_.x,normed);
+      mixNorm(graph,weights_.head,HY4_STREAMS,tile,weights_.finalNorm,normed);
       linear(graph,weights_.lmHead,normed,rowsOf(logits,output,v,4),rows,act,"f32");
     };
     if (all) {
@@ -2438,8 +1970,14 @@ struct Target::Impl {
       }
     } else {
       uint32_t j=0;
-      for (auto &seq:chunk.sequences) collapse(seq.rowBegin+seq.rows-1,1,j++);
+      for (auto &seq:command.chunk.sequences) collapse(seq.rowBegin+seq.rows-1,1,j++);
     }
+  }
+  // The parts in one graph.
+  void forward(CommandGraph &graph,const Chunk &chunk,const kv::PageStorage &kv,
+               const MetalBuffer &hidden,const MetalBuffer &logits,bool all,
+               uint32_t first=0,uint32_t last=UINT32_MAX) {
+    for (auto next=parts(chunk,kv,hidden,logits,all,first,last);next(graph);) {}
   }
 
   // -----------------------------------------------------------------------------------------
@@ -2459,24 +1997,18 @@ struct Target::Impl {
     CalibrationSummary out;
     if (!table.measuredMode()) return out;
     const auto began=AwakeClock::now();
-    const auto envNumber=[](const char *name,uint32_t fallback) {
-      const char *v=std::getenv(name);
-      return v && *v ? uint32_t(std::strtoul(v,nullptr,10)) : fallback;
-    };
-    // HY4_CALIB_MAX_ROWS bounds the measured range (check runs); rows past it keep the rule.
-    const uint32_t R=std::min<uint32_t>({maxRows,KT::kMaxRows,tileRows_,envNumber("HY4_CALIB_MAX_ROWS",KT::kMaxRows)});
-    const uint32_t reps=std::max(1u,envNumber("HY4_CALIB_REPS",3));
-    const uint32_t samples=std::max(1u,envNumber("HY4_CALIB_SAMPLES",2));
-    // A timed run repeats its work until it holds about HY4_CALIB_RUN_US of GPU time (default 300, at most 16
+    const uint32_t R=std::min<uint32_t>({maxRows,KT::kMaxRows,tileRows_});
+    const uint32_t reps=3;
+    const uint32_t samples=2;
+    // A timed run repeats its work until it holds about 300 us of GPU time (at most 16
     // repeats): the GPU stays busy across the run and the submit cost is shared.
-    const double runMs=envNumber("HY4_CALIB_RUN_US",300)/1000.0;
+    const double runMs=300/1000.0;
     // The rows measured: every count to 16 (the common range), then every 4 to 32 and every 8 past it, and the
     // largest; a count between two measured ones takes the lower one's choice (checked again where it is used).
     std::vector<uint32_t> ladder;
     for (uint32_t r=1;r<=R;r+=r<16?1:r<32?4:8) ladder.push_back(r);
     if (ladder.empty() || ladder.back()!=R) ladder.push_back(R);
     uint32_t inner=1;
-    const bool log=envNumber("HY4_CALIB_LOG",1)!=0;
     table.clear();
     table.activate();
     // Decisions: trunk units by shape (each use as the pass encodes it), routers, kv_b layers.
@@ -2527,7 +2059,7 @@ struct Target::Impl {
     // request): the smallest unused buffer that holds each; a new buffer only if none does (counted in extraBytes).
     // Timings do not depend on the values (integer weights decoded, dense products), so the inputs are not written.
     std::vector<MetalBuffer *> planned;
-    forEachScratch(layout_,tileRows_,[&](MetalBuffer Scratch::*field,Placed){ if (s_.*field) planned.push_back(&(s_.*field)); });
+    for (auto field:scratchOwners_) planned.push_back(&(s_.*field));
     std::vector<MetalBuffer> extra;
     std::vector<const MetalBuffer *> taken;
     const auto scratchOf=[&](uint64_t bytes,const char *label)->MetalBuffer {
@@ -2636,7 +2168,7 @@ struct Target::Impl {
       }
       const double noise=std::max(c[inc].worst-c[inc].best,c[best].worst-c[best].best);
       const size_t pick=c.size()<2 || c[inc].best<=c[best].best+noise ? inc : best;
-      if (log && c.size()>1) {
+      if (c.size()>1) {
         std::string line="MEASURED calib "+family+" rows "+std::to_string(rows)+" pick "+std::to_string(c[pick].code);
         for (const auto &e:c) { char t[64]; std::snprintf(t,sizeof t," %d:%.4f/%.4f",int(e.code),e.best,e.worst); line+=t; }
         std::fprintf(stderr,"%s\n",line.c_str());
@@ -2666,14 +2198,14 @@ struct Target::Impl {
           for (uint32_t pass=0;pass<inner;++pass) for (const auto &u:uses) {
             const auto lin=[&](const Hy4Projection &w,const MetalBuffer &dst) {
               if (!products_.fitsLinear(*w.encoded,rows)) return false;
-              products_.linear(g,*w.encoded,x,dst,rows,false);
+              products_.linear(g,*w.encoded,x,dst,rows);
               return true;
             };
             if (u.site==1) {
-              if (!(fullPrecision() && rows<=8 && products_.queryKV(g,*u.pair->encoded,*u.w->encoded,x,y,y2,rows)))
+              if (!(rows<=8 && products_.queryKV(g,*u.pair->encoded,*u.w->encoded,x,y,y2,rows)))
                 if (!lin(*u.pair,y) || !lin(*u.w,y2)) return false;
             } else if (u.site==2) {
-              if (!(fullPrecision() && rows<=8 && products_.shared(g,*u.w->encoded,*u.pair->encoded,*u.third->encoded,x,y2,y,rows)))
+              if (!(rows<=8 && products_.shared(g,*u.w->encoded,*u.pair->encoded,*u.third->encoded,x,y2,y,rows)))
                 if (!lin(*u.w,y2) || !lin(*u.pair,y2) || !lin(*u.third,y)) return false;
             } else if (!lin(*u.w,y)) return false;
           }
@@ -2725,11 +2257,11 @@ struct Target::Impl {
           work.emplace_back();
           for (uint32_t pass=0;pass<inner;++pass) for (const auto &u:uses) {
             if (!products_.fitsLinear(*u.w->encoded,rows)) return false;
-            products_.linear(work.back(),*u.w->encoded,x,y,rows,false);
+            products_.linear(work.back(),*u.w->encoded,x,y,rows);
           }
           return true;
         };
-        record(key,rows,decide(key,rows,{0,1,2,3},build,0,submitAll(build),true));
+        record(key,rows,decide(key,rows,{0,1,2},build,0,submitAll(build),true));
       }
     }
     // kv_b (key and value products of a layer's attention).
@@ -2753,7 +2285,7 @@ struct Target::Impl {
             }
             return true;
           };
-          record(KT::kvbKey(),rows,decide(KT::kvbKey(),rows,{0,1,2,3},build,0,submitAll(build),true));
+          record(KT::kvbKey(),rows,decide(KT::kvbKey(),rows,{0,1,2},build,0,submitAll(build),true));
         }
       }
     }
@@ -2769,7 +2301,7 @@ struct Target::Impl {
         const uint32_t m=std::min<uint32_t>(2,hi-lo+1);
         for (uint32_t i=0;i<m;++i) groups[g].push_back(lo+(2*i+1)*(hi-lo+1)/(2*m));
       }
-      const uint32_t pool=std::min<uint32_t>(envNumber("HY4_CALIB_EXPERT_POOL",128),layout_.experts);
+      const uint32_t pool=std::min<uint32_t>(128,layout_.experts);
       std::vector<std::vector<uint32_t>> chosen(L);
       for (const auto &g:groups) for (auto l:g) {
         std::vector<uint32_t> all;
@@ -2870,36 +2402,22 @@ void Target::onTokenHistoryHeld(std::function<void(int64_t)> changed) {impl_->to
 void Target::readMissing(Hy4TokenHistoryTables::Reader read) {
   impl_->tokenHistory_.readMissing(std::move(read));
 }
-void Target::draft(CommandGraph &g,const kv::PageStorage &kv,const Sequence &seq,uint32_t anchor,
-                   const MetalBuffer &previous,const MetalBuffer &predictions,const MetalBuffer &logits,
-                   bool retainDraftLogits) {
-  impl_->draft(g,kv,seq,anchor,previous,predictions,logits,retainDraftLogits);
-}
-bool Target::draftBatch(CommandGraph &g,const kv::PageStorage &kv,std::span<DraftLane> lanes,
-                        const MetalBuffer &logits,bool retainDraftLogits) {
-  return impl_->draftBatch(g,kv,lanes,logits,retainDraftLogits);
+void Target::draft(CommandGraph &graph,const kv::PageStorage &kv,std::span<const DraftLane> lanes,
+                   const MetalBuffer &proposals) {
+  impl_->draft(graph,kv,lanes,proposals);
 }
 void Target::forward(CommandGraph &graph,const Chunk &chunk,const kv::PageStorage &kv,
                      const MetalBuffer &hidden,const MetalBuffer &logits,bool allRows,
                      uint32_t firstLayer,uint32_t endLayer) {
-  impl_->forward(graph,chunk,kv,hidden,logits,allRows,false,firstLayer,endLayer);
+  impl_->forward(graph,chunk,kv,hidden,logits,allRows,firstLayer,endLayer);
 }
-metal::EncodedCommand Target::encodeNext(const Chunk &chunk,const kv::PageStorage &kv,
-                                         const MetalBuffer &hidden,const MetalBuffer &logits) {
-#if defined(HY4_COMPARE_ROWS) || defined(HY4_TAP)
-  return {};
-#else
-  // HY4_ENCODE_AHEAD_LANES=1: also a pass of several lanes, one row each (Runtime::submit).
-  static const bool lanes=[]{const char *e=std::getenv("HY4_ENCODE_AHEAD_LANES"); return e && std::string_view(e)=="1";}();
-  if (!chunk.decode || (chunk.sequences.size()!=1 && !(lanes && chunk.rows==chunk.sequences.size())) ||
-      (impl_->gatherFrom_ && chunk.rows>=impl_->gatherFrom_)) return {};
-  CommandGraph graph;
-  impl_->forward(graph,chunk,kv,hidden,logits,true,true);
-  return impl_->backend_.encodeNext(graph.command());
-#endif
+std::function<bool(CommandGraph &)> Target::parts(const Chunk &chunk,const kv::PageStorage &kv,
+                                                  const MetalBuffer &hidden,const MetalBuffer &logits,bool allRows,
+                                                  uint32_t firstLayer,uint32_t endLayer) {
+  return impl_->parts(chunk,kv,hidden,logits,allRows,firstLayer,endLayer);
 }
-void Target::prepareInputs(const Chunk &chunk,const kv::PageStorage &kv) {
-  impl_->preparePrefill({chunk,impl_->slot_,kv,{chunk.rows,impl_->tileRows_,impl_->stripRows_}});
+void Target::settle() const noexcept {
+  while (impl_->naming_.load()) std::this_thread::yield();
 }
 void Target::prefetchHistory(std::span<const uint32_t> tokens,uint64_t first,uint32_t count) const {
   for (uint32_t layer=0;layer<impl_->layout_.layers;++layer)
@@ -2907,7 +2425,7 @@ void Target::prefetchHistory(std::span<const uint32_t> tokens,uint64_t first,uin
       impl_->tokenHistory_.prefetch(layer,impl_->weights_.layers[layer].tokenHistory->lookup,tokens,first,count);
 }
 void Target::warmHistory(std::span<const uint32_t> tokens,uint64_t first,uint32_t count) const {
-  if (!Impl::historyWarm() || !count) return;
+  if (!count) return;
   const uint32_t layer=impl_->firstHistoryLayer();
   if (layer>=impl_->layout_.layers) return;
   impl_->tokenHistory_.prefetch(layer,impl_->weights_.layers[layer].tokenHistory->lookup,tokens,first,count);

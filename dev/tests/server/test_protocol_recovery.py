@@ -1,4 +1,4 @@
-# Derived from Splash (Apache-2.0): dev/tests/server/test_protocol_recovery.py at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+# Derived from Splash (Apache-2.0): dev/tests/server/test_protocol_recovery.py at upstream commit d40c250f. Modified for the Hy4 engine.
 import copy
 import json
 import unittest
@@ -17,7 +17,7 @@ from server.thinking import ThinkingCodec
 
 def request_body(**fields):
     return {
-        "model": "f4s",
+        "model": "hy4",
         "messages": [{"role": "user", "content": "hello"}],
         "max_tokens": 16,
         **fields,
@@ -390,7 +390,7 @@ class ProtocolRecoveryTests(unittest.TestCase):
             "POST",
             "/v1/responses",
             {
-                "model": "f4s",
+                "model": "hy4",
                 "input": "weather",
                 "tools": [tool],
                 "stream": True,
@@ -409,7 +409,7 @@ class ProtocolRecoveryTests(unittest.TestCase):
             "POST",
             "/v1/responses",
             {
-                "model": "f4s",
+                "model": "hy4",
                 "input": "continue",
                 "previous_response_id": response["id"],
             },

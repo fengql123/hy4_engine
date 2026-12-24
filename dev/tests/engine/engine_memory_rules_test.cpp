@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): dev/tests/engine/engine_memory_rules_test.cpp at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+// Derived from Splash (Apache-2.0): dev/tests/engine/engine_memory_rules_test.cpp at upstream commit d40c250f. Modified for the Hy4 engine.
 // The memory ledger's rules as the engine applies them: who a claim may take memory from, what a waiting claim
 // holds, and what is no claim at all.
 

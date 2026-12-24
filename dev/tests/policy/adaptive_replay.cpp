@@ -2,7 +2,7 @@
 // ledger ..." line after it) through the adaptive chooser's price function (runtime/draft/AdaptiveChooser.hpp). Each log
 // is one engine life: a fresh Price. Every decode pass is predicted BEFORE its own sample is learned (one step ahead),
 // with the shape it ran: real rows = lanes, verified = rows - lanes, drafting = lanes with more than one row, drafted =
-// verified (exact for forced shapes, HY4_PASS_FORCE_ROWS; a lower bound where a confidence trim dropped drafts).
+// verified (a lower bound where a confidence trim dropped drafts).
 // Measured terms: draft = the ledger's proposal ms (drafter launch to proposals taken), wait = the ledger's gap (GPU
 // idle inside the pass), model = wall - draft - wait + the host gap from the previous decode pass's end.
 // usage: adaptive_replay [--skip K] log...   prints MAPE and mean absolute error by term per log and overall.

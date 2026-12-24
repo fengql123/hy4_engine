@@ -1,4 +1,4 @@
-# Derived from Splash (Apache-2.0): server/dialects/responses.py at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+# Derived from Splash (Apache-2.0): server/dialects/responses.py at upstream commit d40c250f. Modified for the Hy4 engine.
 """OpenAI's Responses API: its routes, the responses it stores, how its
 requests convert to Chat, and its answers, a response or its server-sent
 events."""

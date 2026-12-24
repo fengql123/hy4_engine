@@ -131,7 +131,7 @@ struct Hy4TokenHistoryTables::Impl final {
     constexpr uint32_t stageRows=model::ExecutionLimits::prefillTokenBudget*HY4_TOKEN_HISTORY_HEADS;
     // with prefetching the cache holds a second chunk, the
     // next one's rows read while this one runs (prefetch).
-    const uint32_t ahead=Hy4TokenHistoryTables::prefetching()?stageRows:0;
+    const uint32_t ahead=stageRows;
     auto reservation=model::SparseRowStore::workingBytes(rowBytes,ahead,stageRows)+
                      model::SparseRowStore::cacheBytesFor(uint64_t(stageRows)+ahead,rowBytes);
     if (!readers) readers=std::make_shared<model::SsdReaders>(16);
@@ -199,13 +199,8 @@ uint64_t Hy4TokenHistoryTables::committedBytes() const {
   return bytes;
 }
 
-bool Hy4TokenHistoryTables::prefetching() {
-  static const bool on=[]{const char *e=std::getenv("HY4_HISTORY_PREFETCH"); return !e || std::string_view(e)!="0";}();
-  return on;
-}
-
 uint64_t Hy4TokenHistoryTables::aheadBytes() const {
-  if (!prefetching() || !impl_->fixture.empty()) return 0;
+  if (!impl_->fixture.empty()) return 0;
   constexpr uint32_t rowBytes=HY4_TOKEN_HISTORY_DIM*2;
   constexpr uint32_t stageRows=model::ExecutionLimits::prefillTokenBudget*HY4_TOKEN_HISTORY_HEADS;
   const uint64_t alone=model::SparseRowStore::workingBytes(rowBytes,0,stageRows)+
@@ -266,7 +261,7 @@ void Hy4TokenHistoryTables::onHeldChange(std::function<void(int64_t)> changed) {
 
 void Hy4TokenHistoryTables::prefetch(uint32_t layer, std::span<const int32_t> lookup, std::span<const uint32_t> tokens,
                                      uint64_t first, uint32_t count) const {
-  if (!prefetching() || !count || !impl_->fixture.empty() || impl_->released.load(std::memory_order_relaxed)) return;
+  if (!count || !impl_->fixture.empty() || impl_->released.load(std::memory_order_relaxed)) return;
   const uint32_t pad = impl_->pad;
   if (lookup.size()<=pad || first+count>tokens.size()) return;
   Impl::Table &t = impl_->open(layer);
@@ -288,24 +283,6 @@ Hy4TokenHistoryTables::~Hy4TokenHistoryTables() = default;
 void Hy4TokenHistoryTables::readMissing(Reader reader) {
     if (impl_->fixture.empty()) throw std::logic_error("only an TokenHistory probe may take a row reader");
     impl_->reader=std::move(reader);
-}
-
-
-void Hy4TokenHistoryTables::rows(uint32_t layer, std::span<const int32_t> lookup, std::span<const uint32_t> tokens,
-                           uint64_t first, uint32_t count, uint16_t *rows, uint32_t *mask) const {
-  const uint32_t pad = impl_->pad;
-  std::vector<std::array<uint32_t, 3>> histories(count);
-  for (uint32_t i = 0; i < count; ++i) {
-    const uint64_t position = first + i;
-    if (position >= tokens.size()) throw std::out_of_range("TokenHistory row past its sequence's tokens");
-    for (uint64_t back = 0; back < 3; ++back) histories[i][back] = back > position ? pad : tokens[position - back];
-  }
-  this->rows(layer, lookup, histories, rows, mask);
-}
-
-void Hy4TokenHistoryTables::rows(uint32_t layer, std::span<const int32_t> lookup,
-                           std::span<const std::array<uint32_t, 3>> histories, uint16_t *rows, uint32_t *mask) const {
-  impl_->stage({layer, lookup, {histories.begin(), histories.end()}, rows, mask});
 }
 
 std::vector<std::array<uint32_t, 3>> Hy4TokenHistoryTables::histories(std::span<const uint32_t> tokens, uint64_t first,

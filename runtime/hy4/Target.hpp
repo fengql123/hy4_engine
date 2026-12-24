@@ -1,6 +1,8 @@
 #pragma once
+#include <functional>
 #include <utility>
 #include "hy4/Weights.hpp"
+#include "metal/kernels/hy4/draw.h"
 #include "ops/PageStorage.hpp"
 #include <span>
 #include <vector>
@@ -26,18 +28,16 @@ struct Chunk {
     uint32_t rows{};
     bool decode{}, newPrompt{}, warmup{};
     uint64_t lineage{};
-    bool forecast=true;
 };
 
-// DRAFT: one drafting lane of a batched DFly2 forward (Target::draftBatch): its
-// proposal window (rows = anchor + proposals), anchor, previous hidden row and
-// predictions buffer. logitRows is filled with each proposal's logits row when
-// the logits are retained.
+// A request in a drafter pass: its block (the anchor and the rows that make proposals) behind its committed tokens, the
+// anchor, the target's last hidden row of the token before it, and how its tokens are drawn (the place is the drafter's
+// to fill in).
 struct DraftLane {
-    const Sequence *window{};
+    Sequence window;
     uint32_t anchor{};
-    MetalBuffer previous,predictions;
-    std::vector<uint32_t> logitRows;
+    MetalBuffer previous;
+    Hy4Draw draw{};
 };
 
 kv::Layout pagesFor(const format::Manifest &m);
@@ -47,16 +47,10 @@ kv::Layout pagesFor(const format::Manifest &m);
 // every expert not resident in the expert store (address 0 at the layer's route); the mixing weights use
 // the unbiased sigmoid(logit). Prefill and the next-layer forecast keep exact routing.
 float expertBias();
-// HY4_LANE_TABLE: whether the lane-batched kernels reach their lanes' buffers through one address table a
-// dispatch (1) or one bound buffer a lane (0, Splash's lane bindings, only at a width of 8 lanes). Default 0 at width
-// 8; above 8 lanes the table is the only form (0 refused).
-bool laneTableOn();
 // Cumulative counts over every biased route since start: picks (rows x top_k), picks that differ from the
 // exact selection, token-layers (rows) and token-layers with at least one changed pick.
 struct BiasCounters { uint64_t picks{}, changed{}, rows{}, changedRows{}; };
 BiasCounters biasCounters();
-// HY4_KV_RANGES diagnostic: prints and clears the per-layer KV value ranges written since the last call.
-void kvRangeReport(const char *tag);
 class Target {
 public:
     Target(MetalBackend &,const Weights &,Products &,prefetch::ExpertStore &,
@@ -68,32 +62,26 @@ public:
     void onTokenHistoryHeld(std::function<void(int64_t)> changed);
     uint32_t shortAttentionLimit() const;
     void readMissing(Hy4TokenHistoryTables::Reader);
-    void draft(CommandGraph &,const kv::PageStorage &,const Sequence &,uint32_t anchor,
-               const MetalBuffer &previous,const MetalBuffer &predictions,const MetalBuffer &logits,
-               bool retainDraftLogits=false);
-    // DRAFT (HY4_DRAFT_BATCH=1): every lane's DFly2 block in one forward, the
-    // weights read once for all lanes' rows. False (graph untouched) when the
-    // lanes cannot share one forward; the caller then drafts lane by lane.
-    // the batched draft's lane-batched attention / KV writes (HY4_DRAFT_LANES) and gathered embedding
-    // (HY4_DRAFT_EMBED); set by HY4_DRAFT2_CHECK runs to compare the forms in one process.
-    static void setDraftForms(bool lanes,bool embed);
-    static std::pair<bool,bool> draftForms();
-    bool draftBatch(CommandGraph &,const kv::PageStorage &,std::span<DraftLane>,
-                    const MetalBuffer &logits,bool retainDraftLogits=false);
+    // One drafter pass for up to eight requests, longest block first: proposals[k][j] is proposal j of lanes[k] (a token)
+    // and the logit of the chance that the target takes it; [k] has room for a full block.
+    void draft(CommandGraph &,const kv::PageStorage &,std::span<const DraftLane> lanes,const MetalBuffer &proposals);
     // Layers [firstLayer, endLayer) of a chunk: a prompt command's pass
     // (BatchPlan::passes); a decode runs every layer.
     void forward(CommandGraph &,const Chunk &,const kv::PageStorage &,
                  const MetalBuffer &hidden,const MetalBuffer &logits,bool allRows,
                  uint32_t firstLayer=0,uint32_t endLayer=UINT32_MAX);
-    // A fixed-width decode graph depends on position and live bindings.
-    // Populate sampled inputs only after the preceding pass completes.
-    metal::EncodedCommand encodeNext(const Chunk &,const kv::PageStorage &,
-                                     const MetalBuffer &hidden,const MetalBuffer &logits);
-    void prepareInputs(const Chunk &,const kv::PageStorage &);
+    // The same work in parts, for MetalBackend::submitCommandPartsAsync: each call adds the next part to an empty
+    // graph, false once none is left. The GPU starts on the first layers while the rest is still built. The chunk,
+    // the pages and the buffers stay until the last call.
+    std::function<bool(CommandGraph &)> parts(const Chunk &,const kv::PageStorage &,
+                 const MetalBuffer &hidden,const MetalBuffer &logits,bool allRows,
+                 uint32_t firstLayer=0,uint32_t endLayer=UINT32_MAX);
+    // Waits until the store has taken up every forecast of a command that ended.
+    void settle() const noexcept;
     // starts reading the TokenHistory rows of prompt positions
     // [first, first + count) of `tokens` for a later chunk (a hint).
     void prefetchHistory(std::span<const uint32_t> tokens,uint64_t first,uint32_t count) const;
-    // HOST 1b (ii) (HY4_HISTORY_WARM, default on): starts reading the first TokenHistory layer's rows of decode positions
+    // Starts reading the first TokenHistory layer's rows of decode positions
     // [first, first + count) of `tokens`, a hint the next pass's stage finishes. No effect when the switch is off.
     void warmHistory(std::span<const uint32_t> tokens,uint64_t first,uint32_t count) const;
     // times the decode kernels' alternatives at 1..maxRows rows on this device and fills

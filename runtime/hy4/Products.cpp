@@ -46,33 +46,22 @@ Projection::Projection(MetalBackend &gpu,const format::Matrix &m):matrix(&m) {
     }
 }
 
-Products::Products(MetalBackend &gpu,const format::Manifest &m,uint32_t tileRows,bool integer,uint32_t maxReadoutRows)
-    :policy(metal::WeightPolicy::select(gpu.capabilities(),integer)),
+Products::Products(MetalBackend &gpu,const format::Manifest &m,uint32_t tileRows,uint32_t maxReadoutRows)
+    :backend(&gpu),policy(metal::WeightPolicy::select(gpu.capabilities())),
      capacity(tileRows),hidden(m.descriptor.routedWidth),
      readoutCapacity(maxReadoutRows?std::min(tileRows,maxReadoutRows):tileRows),
      vocabulary(m.descriptor.vocabulary) {
     if (!tileRows || tileRows>512 || hidden%128!=0 || m.descriptor.experts!=HY4_EXPERTS)
         throw std::invalid_argument("incompatible Hy4 projection geometry");
-    if (auto opt=std::getenv("HY4_DIRECT_BF16")) direct_=std::string_view(opt)=="1";
     auto alloc=[&](uint64_t n,const char *label) {
         auto b=gpu.allocateBuffer(n,BufferStorage::Shared,label);
         total+=b.allocatedBytes();
         return b;
     };
-    modelWidth=m.descriptor.hidden;
-    for (auto &[name,a]:m.matrices) if (a.group=="linear_gate")
-        widestGate=std::max(widestGate,a.out);
-    if (policy.integerPrefill) {
-        byteWeights=alloc(uint64_t(modelWidth)*widestGate,"byte weights");
-        digits=alloc(3ull*modelWidth*capacity,"activation digits");
-        scales=alloc(4ull*capacity,"digit scales");
-        digitProduct=alloc(12ull*widestGate*capacity,"digit products");
-    }
     uint64_t mixSize=0,xpSize=0,partSize=0,counters=0;
-    if (policy.matrixRouter)
-        for (auto &[name,a]:m.matrices) if (a.scaleGroup)
-            for (uint32_t rows=1;rows<=capacity;++rows)
-                partSize=std::max<uint64_t>(partSize,4ull*rows*a.out*policy.router(rows,false,a.in,a.out).splits);
+    for (auto &[name,a]:m.matrices) if (a.scaleGroup)
+        for (uint32_t rows=1;rows<=capacity;++rows)
+            partSize=std::max<uint64_t>(partSize,4ull*rows*a.out*policy.router(rows,a.in,a.out).splits);
     for (auto &[name,a]:m.matrices) if (a.n) {
         // The embedding happens to have the readout's shape. It is
         // gathered by tile and never submitted as a dense projection.
@@ -87,30 +76,40 @@ Products::Products(MetalBackend &gpu,const format::Manifest &m,uint32_t tileRows
         }
     }
     mix=alloc(mixSize,"premix");
-    xp=alloc(xpSize,"prepared rows");
-    partial=alloc(partSize,"projection splits");
+    // Expert products and trunk projections are serial, including the
+    // resident and pending halves. Only the saved slots span a projection.
+    // Keep the original view lengths for the kernel selector's fit checks.
+    const uint64_t slots=uint64_t(capacity)*HY4_TOP_K;
+    const auto reuse=[&](MetalBuffer &a,uint64_t na,MetalBuffer &b,uint64_t nb,const char *label){
+        auto storage=alloc(std::max(na,nb),label);
+        a=gpu.view(storage,0,na);
+        b=gpu.view(storage,0,nb);
+    };
+    reuse(xp,xpSize,act,slots*hidden*2,"prepared rows / expert activation");
+    reuse(partial,partSize,product,slots*hidden*8,"projection splits / expert products");
     counter=alloc(counters,"projection counters");
     std::memset(counter.contents(),0,counters);
-    uint64_t slots=uint64_t(capacity)*HY4_TOP_K;
     groups=alloc(slots*groupWords*4,"route groups");
-    act=alloc(slots*hidden*2,"expert activation");
-    product=alloc(slots*hidden*8,"expert products");
-    if (policy.foldExpert) {
-        mid=alloc(256ull*hidden*2,"expert intermediate");
-        joins=alloc(256*4,"expert completion counters");
-        std::memset(joins.contents(),0,joins.sizeBytes());
-    }
+    earlyIds=alloc(slots*4,"resident prompt picks");
+    lateIds=alloc(slots*4,"pending prompt picks");
+    lateSlots=alloc(slots*4,"pending prompt slots");
+    partGrids=alloc(2ull*kPartTiles*kGridWords*4,"prompt product grids");
+
 }
 
-void Products::linear(CommandGraph &graph,const Projection &p,MetalBuffer x,MetalBuffer y,uint32_t rows,bool bf16) const {
+void Products::linear(CommandGraph &graph,const Projection &p,MetalBuffer x,MetalBuffer y,uint32_t rows,
+                      uint32_t outputStride,const Ring *ring) const {
     auto &a=*p.matrix;
     auto k=a.in,n=a.out;
     if (!rows || rows>(n==vocabulary?readoutCapacity:capacity)) throw std::out_of_range("linear tile rows");
-    if (bf16 && !directInput(p,rows)) throw std::invalid_argument("invalid direct input");
-    fits(x,(bf16?2ull:4ull)*k*rows); fits(y,4ull*n*rows);
+    fits(x,4ull*k*rows);
+    const uint32_t stride=outputStride?outputStride:n;
+    if (stride<n || (stride!=n && (a.scaleGroup || rows>32))) throw std::invalid_argument("invalid projection stride");
+    if (ring && !fitsRing(p,rows)) throw std::invalid_argument("no ring output for this projection");
+    if (!ring) fits(y,4ull*((rows-1ull)*stride+n));
     if (a.scaleGroup) {
         if (a.scaleGroup!=128 || n%8) throw std::invalid_argument("router groups");
-        auto tile=policy.router(rows,bf16,k,n);
+        auto tile=policy.router(rows,k,n);
         if (tile.splits) {
             fits(partial,4ull*rows*n*tile.splits);
             U4 shape{k,n,rows,tile.splits};
@@ -121,8 +120,7 @@ void Products::linear(CommandGraph &graph,const Projection &p,MetalBuffer x,Meta
         }
         graph.add(tile.function,{x,p.tiles,p.svh,y},U4{k,n,rows,0},
                   {n/tile.columns,up(rows,tile.rows),1},{tile.threads,1,1});
-        if (bf16) graph.specialize(std::array<uint32_t,5>{0,0,0,0,1});
-        else graph.specialize(U4{0,0,0,0});
+        graph.specialize(U4{0,0,0,0});
         return;
     }
     if (a.mixGroup) {
@@ -133,56 +131,40 @@ void Products::linear(CommandGraph &graph,const Projection &p,MetalBuffer x,Meta
     }
     auto tile=policy.trunk(k,n,a.blockOut,rows,a.readout,a.rateCode());
     // the tile's own kernel says whether the input is staged (the rule's stagedVector or a measured choice).
-    bool staged=tile.rows==1 && tile.function.rfind("t_staged_",0)==0;
-    if (!policy.trunkChoice(k,n,a.blockOut,rows,a.readout,a.rateCode()) &&
-        policy.exactOddRows && k==3072 && a.rateCode()==304 && a.group=="linear_gate" &&
-        a.blockOut==128 && (n==8192 || n==16384) && tile.rows==1) {
-        if (rows==3) { staged=true; tile.columnGroups=1; tile.function="t_staged_3"; }
-    }
+    const bool staged=tile.rows==1 && tile.function.rfind("t_staged_",0)==0;
     uint32_t ns=tile.splits,cg=tile.columnGroups, r=up(rows,tile.rows)*tile.rows;
-    std::array<uint32_t,8> tp{k,n,r,ns,k/(16*ns),0,0,rows};
-    U4 fc{a.rateCode(),a.mult,a.mask,a.blockOut};
+    std::array<uint32_t,8> tp{k,n,r,ns,k/(16*ns),0,stride,rows};
+    auto fc=a.constants();
     if (tile.rows==1) {
         auto ch=vectorChunk(k,ns,policy.vectorRows(rows));
         if (!ch) throw std::invalid_argument("unsupported GEMV split");
-        tp={k,n,k/ns,ns,ch,cg,0,rows};
+        tp={k,n,k/ns,ns,ch,cg,stride,rows};
         if (staged) {
             graph.add("trunk/t_stage",{x,p.suh,xp},DispatchSize{k/128,policy.vectorRows(rows),1},DispatchSize{32,1,1});
             graph.parameterAt(2,tp);
-            if (bf16) graph.specialize(std::array<uint32_t,5>{a.rateCode(),a.mult,a.mask,a.blockOut,1});
-            else graph.specialize(fc);
+            graph.specialize(fc);
             x=xp;
         }
         graph.add("trunk/"+tile.function,{x,p.tiles,p.suh,p.svh,y,partial,counter},
                   DispatchSize{n/(32*cg),ns,1},DispatchSize{64*cg,1,1});
         graph.parameterAt(6,tp);
-        if (bf16) graph.specialize(std::array<uint32_t,5>{a.rateCode(),a.mult,a.mask,a.blockOut,1});
-        else graph.specialize(fc);
+        graph.specialize(fc);
     } else {
         graph.add("trunk/t_xprep",{x,p.suh,xp},DispatchSize{k/128,r,1},DispatchSize{32,1,1});
         graph.parameterAt(2,tp); graph.specialize(fc);
-        if (tile.fused && a.group=="linear_gate" &&
-            policy.integerTile(a.byteGrid,rows,k,n,a.blockOut,modelWidth,widestGate)) {
-            tp={k,n,rows,1,k/16,3,0,rows};
-            graph.add("trunk/x16_bytes",{p.tiles,byteWeights},DispatchSize{k/128,n/16,1},DispatchSize{256,1,1});
-            graph.parameterAt(1,tp); graph.specialize(fc);
-            graph.add("trunk/x16_digits",{xp,digits,scales},DispatchSize{rows,1,1},DispatchSize{256,1,1});
-            graph.parameterAt(1,tp); graph.specialize(fc);
-            graph.add("trunk/x16_product",{digits,byteWeights,digitProduct},DispatchSize{n/64,3*rows/64,1},
-                      DispatchSize{128,1,1});
-            graph.parameterAt(2,U4{3*rows,n,k,0});
-            graph.add("trunk/x16_combine",{digitProduct,p.svh,y,scales},
-                      DispatchSize{n/128,rows,1},DispatchSize{32,1,1});
-            graph.parameterAt(2,tp); graph.specialize(fc);
-            return;
-        }
-        std::vector<MetalBuffer> args{xp,p.tiles,tile.fused?y:partial};
+        const bool fusedRing=ring && tile.fused;
+        if (fusedRing) tp[6]=ring->slot;
+        std::vector<MetalBuffer> args{xp,p.tiles,fusedRing?ring->keys:tile.fused?y:partial};
         if (tile.fused) args.push_back(p.svh);
-        graph.add("trunk/"+tile.function,std::move(args),DispatchSize{tile.fused?n/128:n/tile.width,r/tile.rows,ns},
-                  DispatchSize{tile.fused?256u:32u,1,1});
+        if (fusedRing) args.push_back(ring->values);
+        graph.add(fusedRing?"trunk/tf16_ring_64_16":"trunk/"+tile.function,std::move(args),
+                  DispatchSize{tile.fused?n/128:n/tile.width,r/tile.rows,ns},DispatchSize{tile.fused?256u:32u,1,1});
         graph.parameterAt(2,tp); graph.specialize(fc);
         if (!tile.fused) {
-            graph.add("trunk/t_xout",{partial,p.svh,y},DispatchSize{n/a.blockOut,rows,1},DispatchSize{32,1,1});
+            if (ring) tp[6]=ring->slot;
+            graph.add(ring?"trunk/t_xout_ring":"trunk/t_xout",
+                      ring?std::vector<MetalBuffer>{partial,p.svh,ring->keys,ring->values}:std::vector<MetalBuffer>{partial,p.svh,y},
+                      DispatchSize{n/a.blockOut,rows,1},DispatchSize{32,1,1});
             graph.parameterAt(2,tp); graph.specialize(fc);
         }
     }
@@ -194,7 +176,7 @@ bool Products::queryKV(CommandGraph &graph,const Projection &q,const Projection 
     auto &b=*kv.matrix;
     if (!rows || rows>8 || rows>capacity || a.mixGroup || b.mixGroup || a.scaleGroup || b.scaleGroup ||
         a.in!=3072 || b.in!=a.in || a.out!=1024 || b.out!=576 || a.blockOut!=128 || b.blockOut!=64 ||
-        a.rateCode()!=b.rateCode() || a.mult!=b.mult || a.mask!=b.mask) return false;
+        !a.sameDecoder(b)) return false;
     auto tile=policy.trunk(b.in,b.out,b.blockOut,rows,false,b.rateCode());
     auto r=policy.vectorRows(rows),ns=tile.splits,cg=tile.columnGroups;
     if (tile.rows!=1 || ns!=4 || 4ull*(a.out+b.out)*r*ns>partial.sizeBytes() ||
@@ -206,7 +188,7 @@ bool Products::queryKV(CommandGraph &graph,const Projection &q,const Projection 
               {x,q.tiles,q.suh,q.svh,query,partial,counter,kv.tiles,kv.suh,kv.svh,keys},
               DispatchSize{(a.out+b.out)/(32*cg),ns,1},DispatchSize{64*cg,1,1});
     graph.parameterAt(6,std::array<uint32_t,8>{a.in,a.out,a.in/ns,ns,ch,cg,0,rows});
-    graph.specialize(U4{a.rateCode(),a.mult,a.mask,a.blockOut});
+    graph.specialize(a.constants());
     return true;
 }
 
@@ -216,29 +198,34 @@ bool Products::shared(CommandGraph &graph,const Projection &gate,const Projectio
     auto k=a.in,n=a.out;
     auto same=[&](const format::Matrix &m) {
         return !m.mixGroup && !m.scaleGroup && m.in==k && m.out==n && m.blockOut==a.blockOut &&
-               m.rateCode()==a.rateCode() && m.mult==a.mult && m.mask==a.mask;
+               m.sameDecoder(a);
     };
-    if (!rows || rows>8 || rows>capacity || !same(a) || !same(*u.matrix) || !same(*latent.matrix)) return false;
+    if (!rows || rows>8 || rows>capacity || !same(a) || !same(*u.matrix)) return false;
+    // The third plane needs the same decoder. Gate and up can still
+    // run as a pair when the latent matrix has its own code.
+    const bool trio=same(*latent.matrix);
+    const uint32_t planes=trio?3u:2u;
     auto tile=policy.trunk(k,n,a.blockOut,rows,false,a.rateCode());
     auto r=policy.vectorRows(rows),ns=tile.splits,cg=tile.columnGroups;
-    if (tile.rows!=1 || 3ull*r*ns*n*4>partial.sizeBytes() || 3ull*n/a.blockOut*4>counter.sizeBytes()) return false;
+    if (tile.rows!=1 || 4ull*planes*r*ns*n>partial.sizeBytes() || 4ull*planes*n/a.blockOut>counter.sizeBytes()) return false;
     auto ch=vectorChunk(k,ns,r);
     if (!ch) return false;
     fits(x,4ull*k*rows); fits(gateUp,8ull*n*rows); fits(routed,4ull*n*rows);
     graph.add("trunk/t_shared_"+std::to_string(r),
               {x,gate.tiles,gate.suh,gate.svh,gateUp,partial,counter,u.tiles,u.suh,u.svh,
                latent.tiles,latent.suh,latent.svh,routed},
-              DispatchSize{n/(32*cg),ns,3},DispatchSize{64*cg,1,1});
+              DispatchSize{n/(32*cg),ns,planes},DispatchSize{64*cg,1,1});
     graph.parameterAt(6,std::array<uint32_t,8>{k,n,k/ns,ns,ch,cg,0,rows});
-    graph.specialize(U4{a.rateCode(),a.mult,a.mask,a.blockOut});
+    graph.specialize(a.constants());
+    if (!trio) linear(graph,latent,x,routed,rows);
     return true;
 }
 
 // The router already hands the host every selected slot. Prepare the
-// narrow group records in that idle-GPU interval. Insertion order within
-// each expert is essential for a mixed matrix/scalar tail at sixteen rows.
+// group records for one staging round in that interval. Insertion order within
+// each expert is essential for a mixed matrix/scalar tail in wide tiles.
 bool Products::hostGroups(uint32_t rows) const {
-    return rows>=2 && rows<=16 && rows<capacity && !policy.foldExpert;
+    return rows>=2 && rows<=splitRows() && rows<capacity;
 }
 void Products::groupRoutes(const prefetch::ExpertStore &store,uint32_t layer,
                            std::span<const uint32_t> ids) const {
@@ -293,73 +280,158 @@ void Products::experts(CommandGraph &graph,const prefetch::ExpertStore &store,ui
         fits(saveSlots?saveSlots:priorSlots,4ull*slots*hidden);
     }
     auto &b=store.buffers(layer);
-    auto tile=policy.expert(layer,rows);
-    auto &fc=tile.constants;
-    auto prefix="experts/"+std::to_string(layer)+"/";
-    // A single group per slot is an upper bound. Empty groups take part
-    // in the final reduction barrier, even for absent records.
-    if (policy.foldExpert && tile.narrow && slots<=256 && hidden/128<=256) {
-        auto blocks=hidden/128;
-        graph.add(prefix+"e_gprep",{x,ids,b.descriptors,b.descriptors,b.addresses,groups,act},
-                  DispatchSize{1+up(blocks*slots,8),1,1},DispatchSize{256,1,1});
-        graph.parameterAt(5,std::array<uint32_t,2>{slots,tile.group});
-        graph.specialize(fc);
-        for (bool down:{false,true}) {
-            uint32_t columns=hidden/(down?32:16);
-            auto op=prefix+(down?"e_downr_rg":"e_gum_rg")+std::to_string(tile.group);
-            std::vector<MetalBuffer> args{b.descriptors,b.addresses,groups,down?mid:act,product,b.descriptors,b.items};
-            if (down) args.insert(args.end(),{ids,scores,out,joins});
-            else args.insert(args.end(),{mid,joins});
-            graph.add(op,std::move(args),DispatchSize{columns/(fc[3]?1:fc[2]),slots,fc[down?1:0]},
-                      DispatchSize{32*fc[2],1,1});
-            graph.specialize(fc);
-            graph.scratch(fc[3]?32*16*fc[2]*tile.group:16);
-        }
-        return;
+    const auto prefix="experts/"+std::to_string(layer)+"/";
+    Run run{.ids=ids,.addresses=b.addresses,.x=x,.partials=product,.outputs=product,.grouped=grouped};
+    if (grouped) {
+        run.gateGrid={groups,4ull*groupWords*slots};
+        run.downGrid={groups,4ull*(groupWords*slots+3)};
     }
-    // Bound the histogram without reading it back. Empty groups return
-    // before touching either the input vector or the expert's address.
-    uint32_t window=slots/tile.bins;
-    uint32_t stride=(window+std::min(window,HY4_EXPERTS)*(tile.group-1))/tile.group;
-    if (!tile.direct && !grouped) {
-        graph.add(prefix+(tile.narrow?"e_group":"e_wide"),{ids,b.descriptors,groups},
-                  U4{window,tile.group,0,stride},{tile.bins,1,1},{tile.narrow?256u:512u,1,1});
-        graph.specialize(fc);
-    }
-    // In addressed mode the first legacy source argument is unused.
-    auto prep=[&](const std::string &name,MetalBuffer src) {
-        graph.add(prefix+name,{src,ids,b.descriptors,b.descriptors,b.addresses,act},
-                  DispatchSize{hidden/128,slots,1},DispatchSize{32,1,1});
-        graph.specialize(fc);
-    };
-    auto multiply=[&](bool down) {
-        auto op=prefix+(down?"e_down_":"e_gu_")+policy.product(tile,rows);
-        uint32_t sgs=fc[2],columns=down?hidden/32:hidden/16;
-        graph.add(op,{b.descriptors,b.addresses,tile.direct?ids:groups,act,product,b.descriptors,b.items},
-                  DispatchSize{up(columns,fc[3]?1:sgs),stride*tile.bins,fc[down?1:0]},
-                  DispatchSize{32*sgs,1,1});
-        if (policy.exactOddRows && layer<18 && rows>=3 && rows<=5 && tile.shortProduct)
-            graph.specialize(std::array<uint32_t,5>{fc[0],fc[1],fc[2],fc[3],1});
-        else graph.specialize(fc);
-        if (grouped) graph.indirect({groups,4ull*(groupWords*slots+(down?3u:0u))});
-        graph.scratch(fc[3]?32*16*sgs*tile.group:16);
-    };
-    prep("e_prep",x);
-    multiply(false);
-    prep("e_mid",product);
-    multiply(true);
+    this->slots(graph,prefix,b,layer,rows,run);
     // The original e_reduce ABI can save each unweighted slot before
     // reduction. Replaying those slots at the original pick index avoids
     // a different sum order when only a subset waited for storage.
-    auto reduce=[&](MetalBuffer dst,bool save) {
-        graph.add(prefix+"e_reduce",{product,ids,b.descriptors,b.descriptors,b.addresses,scores,
-                                     dst,priorSlots?priorSlots:x},
-                  DispatchSize{hidden/128,rows,1},DispatchSize{32*HY4_TOP_K,1,1});
-        graph.parameterAt(7,std::array<uint32_t,5>{slots,tile.group,uint32_t(save),stride,uint32_t(bool(priorSlots))});
+    if (saveSlots) sums(graph,prefix,b,layer,rows,run,scores,saveSlots,true,priorSlots);
+    sums(graph,prefix,b,layer,rows,run,scores,out,false,priorSlots);
+}
+
+namespace {
+// Records of a tile's groups: a bound for one bin of its slots, without reading the histogram back.
+uint32_t groupStride(const metal::ExpertTile &tile,uint32_t window) {
+    return (window+std::min(window,HY4_EXPERTS)*(tile.group-1))/tile.group;
+}
+}
+
+void Products::slots(CommandGraph &graph,const std::string &prefix,const prefetch::LayerBuffers &b,uint32_t layer,
+                     uint32_t rows,const Run &run) const {
+    const auto tile=policy.expert(layer,rows);
+    const auto &fc=tile.constants;
+    const uint32_t slots=rows*HY4_TOP_K,window=slots/tile.bins,stride=groupStride(tile,window);
+    // Empty groups return before touching either the input vector or the expert's address.
+    if (!tile.direct && !run.grouped) {
+        graph.add(prefix+(tile.narrow?"e_group":"e_wide"),{run.ids,b.descriptors,groups},
+                  U4{window,tile.group,0,stride},{tile.bins,1,1},{tile.narrow?256u:512u,1,1});
         graph.specialize(fc);
+    }
+    auto prep=[&](const std::string &name,const MetalBuffer &src) {
+        std::vector<MetalBuffer> args{src,run.ids,b.descriptors,run.addresses,act};
+        if (run.listed) args.push_back(run.listed);
+        graph.add(prefix+name+(run.listed?"_at":""),std::move(args),DispatchSize{hidden/128,slots,1},DispatchSize{32,1,1});
+        graph.specialize(fc);
+        if (run.listGrid.buffer) graph.indirect(run.listGrid);
     };
-    if (saveSlots) reduce(saveSlots,true);
-    reduce(out,false);
+    auto multiply=[&](bool down) {
+        auto op=prefix+(down?"e_down_":"e_gu_")+policy.product(tile);
+        uint32_t sgs=fc[2],columns=down?hidden/32:hidden/16;
+        graph.add(op,{run.addresses,tile.direct?run.ids:groups,act,down?run.outputs:run.partials,b.descriptors,b.items},
+                  DispatchSize{up(columns,fc[3]?1:sgs),stride*tile.bins,fc[down?1:0]},
+                  DispatchSize{32*sgs,1,1});
+        if (layer<18 && rows>=3 && tile.shortProduct)
+            graph.specialize(std::array<uint32_t,5>{fc[0],fc[1],fc[2],fc[3],1});
+        else graph.specialize(fc);
+        if (const auto &grid=down?run.downGrid:run.gateGrid; grid.buffer) graph.indirect(grid);
+        graph.scratch(fc[3]?32*16*sgs*tile.group:16);
+    };
+    prep("e_prep",run.x);
+    multiply(false);
+    prep("e_mid",run.partials);
+    multiply(true);
+}
+
+void Products::sums(CommandGraph &graph,const std::string &prefix,const prefetch::LayerBuffers &b,uint32_t layer,
+                    uint32_t rows,const Run &run,MetalBuffer scores,MetalBuffer out,bool save,MetalBuffer prior) const {
+    const auto tile=policy.expert(layer,rows);
+    const uint32_t slots=rows*HY4_TOP_K;
+    graph.add(prefix+"e_reduce",{run.outputs,run.ids,b.descriptors,run.addresses,scores,out,prior?prior:run.x},
+              DispatchSize{hidden/128,rows,1},DispatchSize{32*HY4_TOP_K,1,1});
+    graph.parameterAt(6,std::array<uint32_t,5>{slots,tile.group,uint32_t(save),groupStride(tile,slots/tile.bins),
+                                               uint32_t(bool(prior))});
+    graph.specialize(tile.constants);
+}
+
+std::optional<Products::Parts> Products::parts(uint32_t layer,std::span<const PrefillTiles::Tile> tiles) const {
+    if (tiles.empty() || tiles.size()>kPartTiles) return std::nullopt;
+    Parts result;
+    uint64_t widest=0;
+    for (const auto &t:tiles) {
+        const auto tile=policy.expert(layer,t.rows);
+        const uint64_t slot=4ull*hidden*t.rows*HY4_TOP_K;
+        result.tiles.push_back({t.first,t.rows,result.partials});
+        result.partials+=slot*tile.constants[1];
+        widest=std::max(widest,2*slot*tile.constants[0]);
+    }
+    if (result.partials+widest>product.sizeBytes()) return std::nullopt;
+    return result;
+}
+
+void Products::divide(const prefetch::ExpertStore &store,uint32_t layer,const Parts &parts,const uint32_t *ids) const {
+    const auto &b=store.buffers(layer);
+    const auto *desc=static_cast<const format::ExpertDescriptor *>(b.descriptors.contents());
+    const auto *address=static_cast<const uint64_t *>(b.addresses.contents());
+    auto *early=static_cast<uint32_t *>(earlyIds.contents()),*late=static_cast<uint32_t *>(lateIds.contents());
+    auto *listed=static_cast<uint32_t *>(lateSlots.contents()),*grid=static_cast<uint32_t *>(partGrids.contents());
+    for (const auto &part:parts.tiles) {
+        const auto tile=policy.expert(layer,part.rows);
+        const uint32_t base=part.first*HY4_TOP_K,window=part.rows*HY4_TOP_K/tile.bins,stride=groupStride(tile,window);
+        // A part without a slot keeps one group and one slot in its grids, both empty.
+        uint32_t count=0;
+        std::array<uint32_t,2> made{1,1};
+        for (uint32_t bin=0;bin<tile.bins;++bin) {
+            std::array<uint16_t,HY4_EXPERTS> picked{};
+            std::array<uint32_t,2> in{};
+            for (uint32_t slot=bin*window;slot<(bin+1)*window;++slot) {
+                const uint32_t e=ids[base+slot];
+                const bool live=e<HY4_EXPERTS && desc[e][1],resident=live && address[e];
+                early[base+slot]=resident?e:UINT32_MAX;
+                late[base+slot]=live && !resident?e:UINT32_MAX;
+                if (!live) continue;
+                if (!resident) listed[base+count++]=slot;
+                if (picked[e]++%tile.group==0) ++in[!resident];
+            }
+            for (uint32_t k=0;k<2;++k) if (in[k]) made[k]=bin*stride+in[k];
+        }
+        if (!count) listed[base+count++]=0;
+        const auto &fc=tile.constants;
+        const uint32_t items=fc[3]?1u:fc[2];
+        for (uint32_t k=0;k<2;++k,grid+=kGridWords) {
+            const std::array<uint32_t,kGridWords> words{hidden/128,count,1,up(hidden/16,items),made[k],fc[0],
+                                                        up(hidden/32,items),made[k],fc[1]};
+            std::copy(words.begin(),words.end(),grid);
+        }
+    }
+}
+
+void Products::partProducts(CommandGraph &graph,const prefetch::ExpertStore &store,uint32_t layer,const Parts &parts,
+                            uint32_t index,bool late,MetalBuffer x) const {
+    const auto &part=parts.tiles.at(index);
+    const auto &b=store.buffers(layer);
+    const auto tile=policy.expert(layer,part.rows);
+    const uint32_t slots=part.rows*HY4_TOP_K;
+    const uint64_t at=4ull*part.first*HY4_TOP_K,grids=4ull*kGridWords*(2*index+late);
+    fits(x,4ull*part.rows*hidden);
+    Run run{.ids=backend->view(late?lateIds:earlyIds,at,4ull*slots),.addresses=late?store.loadAddresses():b.addresses,.x=x,
+            .partials=backend->view(product,parts.partials,8ull*slots*hidden*tile.constants[0]),
+            .outputs=backend->view(product,part.outputs,4ull*slots*hidden*tile.constants[1])};
+    if (late) {
+        run.listed=backend->view(lateSlots,at,4ull*slots);
+        run.listGrid={partGrids,grids};
+    }
+    // A product without groups takes its slots one by one.
+    if (!tile.direct) {
+        run.gateGrid={partGrids,grids+12};
+        run.downGrid={partGrids,grids+24};
+    }
+    this->slots(graph,"experts/"+std::to_string(layer)+"/",b,layer,part.rows,run);
+}
+
+void Products::partSums(CommandGraph &graph,const prefetch::ExpertStore &store,uint32_t layer,const Parts &parts,
+                        uint32_t index,MetalBuffer ids,MetalBuffer scores,MetalBuffer out) const {
+    const auto &part=parts.tiles.at(index);
+    const auto tile=policy.expert(layer,part.rows);
+    const uint32_t slots=part.rows*HY4_TOP_K;
+    fits(ids,4ull*slots); fits(scores,4ull*slots); fits(out,4ull*part.rows*hidden);
+    const Run run{.ids=ids,.addresses=store.loadAddresses(),.x=ids,.partials={},
+                  .outputs=backend->view(product,part.outputs,4ull*slots*hidden*tile.constants[1])};
+    sums(graph,"experts/"+std::to_string(layer)+"/",store.buffers(layer),layer,part.rows,run,scores,out,false,{});
 }
 // whether linear() can run this projection at `rows` with the tile the policy gives now (its scratch is
 // sized by the rule's tiles; a measured alternative must fit the same buffers, so the memory plan is unchanged).
@@ -368,7 +440,7 @@ bool Products::fitsLinear(const Projection &p,uint32_t rows) const {
     const auto k=a.in,n=a.out;
     if (!rows || rows>(n==vocabulary?readoutCapacity:capacity)) return false;
     if (a.scaleGroup) {
-        auto tile=policy.router(rows,false,k,n);
+        auto tile=policy.router(rows,k,n);
         return !tile.splits || 4ull*rows*n*tile.splits<=partial.sizeBytes();
     }
     auto tile=policy.trunk(k,n,a.blockOut,rows,a.readout,a.rateCode());

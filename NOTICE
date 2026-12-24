@@ -1,13 +1,10 @@
 hy4_engine
 
 This engine contains code derived from Splash (https://github.com/incoai/splash,
-Apache License 2.0), taken at upstream commit d40c250f. Every file derived from
-Splash names its source path and that commit in its first lines and is listed in
-ATTRIBUTION.md.
+Apache License 2.0). ATTRIBUTION.md lists the source files at d40c250f and
+identifies the additional file from the fork.
 
-Some Metal kernels contain parts adapted from Sushi
+Some Metal kernels and host routines contain parts adapted from Sushi
 (https://github.com/beamivalice/sushi, MIT License) and, through it, from MLX
 (https://github.com/ml-explore/mlx, MIT License). ATTRIBUTION.md lists those
 files. The license texts are in THIRD_PARTY_NOTICES.
-
-The other files were written for this project.

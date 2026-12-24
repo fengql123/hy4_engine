@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): dev/tests/engine/timing_profile_test.cpp at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+// Derived from Splash (Apache-2.0): dev/tests/engine/timing_profile_test.cpp at upstream commit d40c250f. Modified for the Hy4 engine.
 // The fakes' time: the profiles against the commands they are fitted to,
 // the structure every profile keeps, the work the fake model reports, and
 // the harness clock that runs commands for the profile's time.

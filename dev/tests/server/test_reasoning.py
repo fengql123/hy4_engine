@@ -1,4 +1,4 @@
-# Derived from Splash (Apache-2.0): dev/tests/server/test_reasoning.py at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+# Derived from Splash (Apache-2.0): dev/tests/server/test_reasoning.py at upstream commit d40c250f. Modified for the Hy4 engine.
 """Reasoning effort and thinking mode as a request sets them and the chat
 template renders them; the server's default effort is in
 test_default_reasoning.py."""
@@ -35,7 +35,7 @@ class ReasoningTests(HarnessTestCase):
             FakeRuntime(), tokenizer, lambda _record: None
         )
         self.addCleanup(backend.close)
-        app = make_frontend(tokenizer, backend, "f4s", 128, 1, 2)
+        app = make_frontend(tokenizer, backend, "hy4", 128, 1, 2)
         for effort in ("xhigh", "medium", "low"):
             app.prepare(chat_body(reasoning_effort=effort), deadline=FOREVER)
             template = tokenizer.templates[-1][1]
@@ -72,7 +72,7 @@ class ReasoningTests(HarnessTestCase):
                             "POST", "/v1/chat/completions", {**body, "stream": stream}
                         )
                         self.assertEqual(status, 200, payload)
-                        self.assertEqual("think:" in factory.grammars[-1], default)
+                        self.assertEqual("think: TEXT " in factory.grammars[-1], default)
                         if stream:
                             self.assertEqual(b'"reasoning_content"' in payload, default)
                             self.assertIn(b"[DONE]", payload)
@@ -95,7 +95,7 @@ class ReasoningTests(HarnessTestCase):
         app = make_frontend(
             tokenizer,
             None,
-            "f4s",
+            "hy4",
             128,
             1,
             2,
@@ -144,7 +144,7 @@ class ReasoningTests(HarnessTestCase):
 
     def test_reasoning_template_errors_do_not_silently_drop_effort(self):
         tokenizer = TemplateTokenizer(reasoning_template(efforts=("medium",)))
-        app = make_frontend(tokenizer, None, "f4s", 128, 1, 2)
+        app = make_frontend(tokenizer, None, "hy4", 128, 1, 2)
         tokenizer.templates.clear()
         with self.assertRaises(api.APIError):
             app.prepare(chat_body(reasoning_effort="high"), deadline=FOREVER)
@@ -162,7 +162,7 @@ class ReasoningTests(HarnessTestCase):
 
     def test_reasoning_effort_accepts_only_standard_protocol_values(self):
         tokenizer = FakeTokenizer()
-        app = make_frontend(tokenizer, None, "f4s", 128, 1, 2)
+        app = make_frontend(tokenizer, None, "hy4", 128, 1, 2)
         tokenizer.templates.clear()
         for effort in ("", "on", "off", "ultra", True, 1, [], {}):
             with (
@@ -186,7 +186,7 @@ class ReasoningTests(HarnessTestCase):
                 "{% if add_generation_prompt %}"
                 "{{ '<｜hy_start:opensource｜>assistant\\n" + prefix + "' }}{% endif %}"
             )
-            app = make_frontend(tokenizer, None, "f4s", 128, 1, 2)
+            app = make_frontend(tokenizer, None, "hy4", 128, 1, 2)
             with self.subTest(effort=effort):
                 job = app.prepare(chat_body(reasoning_effort=effort), deadline=FOREVER)
                 self.assertEqual(job.thinking, thinking)

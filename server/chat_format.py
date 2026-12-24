@@ -1,4 +1,4 @@
-# Derived from Splash (Apache-2.0): server/chat_format.py at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+# Derived from Splash (Apache-2.0): server/chat_format.py at upstream commit d40c250f. Modified for the Hy4 engine.
 """Hy4 token, reasoning and tool-call contract."""
 import json
 from dataclasses import dataclass

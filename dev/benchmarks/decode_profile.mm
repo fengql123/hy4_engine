@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): dev/benchmarks/decode_profile.mm at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+// Derived from Splash (Apache-2.0): dev/benchmarks/decode_profile.mm at upstream commit d40c250f. Modified for the Hy4 engine.
 // Splash dispatch attribution. Called only by the isolated profile build.
 #include "metal/BackendInstrumentation.hpp"
 #include "DispatchReplay.hpp"
@@ -47,6 +47,7 @@ void print(const std::string &title, const Table &table, double divisor,
   }
 }
 
+std::map<uint32_t, std::pair<uint64_t, Table>> &rowTables();
 void reset(metal::MetalBackend &backend) {
   metal::BackendInstrumentation::setDispatchProfiling(backend,true);
 }
@@ -55,9 +56,28 @@ void finish(metal::MetalBackend &backend) {
   auto timings=metal::BackendInstrumentation::takeDispatchProfile(backend);
   metal::BackendInstrumentation::setDispatchProfiling(backend,false);
   accumulate(table,timings);
-  if (table.empty()) throw std::runtime_error("no dispatch data");
+  if (table.empty() && rowTables().empty()) throw std::runtime_error("no dispatch data");
   for (const auto &[name,entry]:table)
     std::printf("MEASURED isolated %s %llu %.6f\n",name.c_str(),
         static_cast<unsigned long long>(entry.dispatches),entry.gpuSeconds*1e3);
+}
+// The dispatches since the last call, filed under a pass's row count.
+std::map<uint32_t, std::pair<uint64_t, Table>> &rowTables() {
+  static std::map<uint32_t, std::pair<uint64_t, Table>> tables;
+  return tables;
+}
+void takeRows(metal::MetalBackend &backend, uint32_t rows) {
+  auto timings = metal::BackendInstrumentation::takeDispatchProfile(backend);
+  auto &entry = rowTables()[rows];
+  ++entry.first;
+  accumulate(entry.second, timings);
+}
+void printRows() {
+  for (const auto &[rows, entry] : rowTables())
+    for (const auto &[name, a] : entry.second)
+      std::printf("MEASURED rowprofile rows %u passes %llu %s %llu %.6f\n", rows,
+                  static_cast<unsigned long long>(entry.first), name.c_str(),
+                  static_cast<unsigned long long>(a.dispatches), a.gpuSeconds * 1e3);
+  rowTables().clear();
 }
 } // namespace splash::benchmark::profile

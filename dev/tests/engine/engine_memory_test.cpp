@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): dev/tests/engine/engine_memory_test.cpp at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+// Derived from Splash (Apache-2.0): dev/tests/engine/engine_memory_test.cpp at upstream commit d40c250f. Modified for the Hy4 engine.
 #include "EngineHarness.hpp"
 #include "EngineTestSupport.hpp"
 #include "FakeElasticPool.hpp"
@@ -4023,6 +4023,56 @@ void testWindowTrimServesThroughTheHostPause() {
           "the pages the prompt's windows passed stayed Full under the host's pause");
 }
 
+// With packed KV the representation read by attention depends on trimming.
+// The store takes the last byte after the first Slim extent. A second
+// extent has to displace store units even though trim cannot wait.
+void testPackedTrimAtTheStoreLimit() {
+  const auto run = [](uint32_t lanes, uint32_t tokens) {
+    constexpr uint32_t extent = 8, unit = extent * 1024, units = 1024;
+    constexpr uint64_t limit = (units + 1) * unit;
+    test::TestKvStorage storage(4096, 4096, extent, 0, 1024);
+    GovernedHost host({.limitBytes = limit});
+    host.through(storage);
+    KvPool pool(storage, 0);
+    engine::Cache cache(pool, nullptr, nullptr, std::nullopt, CacheWindowPolicy{2, true, 64, 1, true});
+    Executor model(lanes);
+    model.lanes = lanes;
+    model.kv = &storage;
+    model.windowPages = 2;
+    model.decodeFinishes = false;
+    Events events;
+    test::FakeElasticPool experts("experts", host.memory, unit, 1, units, units, 1);
+    static_cast<void>(host.governor.ledger().addPool(experts));
+    engine::Engine engine(host.connect({.maxContext = 65536}), cache, model, events);
+    guardReleases(storage, engine);
+    {
+      const test::ClaimScope floor(host.governor, ClaimClass::Floor);
+      require(bool(pool.fillRunway(kv::PageForm::Slim)), "no initial Slim runway");
+    }
+    host.governor.growToTargets(0, MemoryPressure::Normal);
+    require(host.memory.total() == limit && experts.units() == units, "store left uncharged room");
+    for (uint32_t id = 1; id <= lanes; ++id) {
+      auto value = request(id, ScatteredPages::prompt(100000 * id, tokens));
+      value.maxNewTokens = 8;
+      engine.submit(std::move(value));
+    }
+    double now = 1;
+    tickUntil(engine, now, [&] { return idle(engine); }, "packed prompt stalled at the store limit");
+    require(events.completedCount == lanes && events.failures.empty(), "packed prompt failed");
+    require(cache.snapshot().window->trimmedPages >= lanes * (tokens / KvCache::pageTokens - 8),
+            "packed trim stopped at the first Slim extent");
+    const uint32_t reduced = experts.units();
+    require(reduced < units, "KV did not reclaim store units");
+    static_cast<void>(pool.reclaimEmptyExtents(false, 4096, kv::PageForm::Full));
+    host.governor.growToTargets(now, MemoryPressure::Normal);
+    require(experts.units() > reduced, "freed Full extents did not regrow the store");
+    require(host.memory.peak() == limit, "packing exceeded the engine budget");
+  };
+  run(1, 1536);
+  run(8, 1536);
+  run(1, 32768);
+}
+
 // Ledger takes run outside any allocation's scope: trims met by the Slim runway's last free pages allocate no
 // extent.
 void testTrimsAtTheSlimRunwaysLastPagesAllocateNothing() {
@@ -6590,6 +6640,7 @@ std::span<const test::TestCase> memoryTests() {
       {"testCompactionWaitsForTheCommandInFlight", testCompactionWaitsForTheCommandInFlight},
       {"testWindowTrimChangesNoOutput", testWindowTrimChangesNoOutput},
       {"testWindowTrimServesThroughTheHostPause", testWindowTrimServesThroughTheHostPause},
+      {"testPackedTrimAtTheStoreLimit", testPackedTrimAtTheStoreLimit},
       {"testTrimsAtTheSlimRunwaysLastPagesAllocateNothing", testTrimsAtTheSlimRunwaysLastPagesAllocateNothing},
       {"testAllocationCausesRemainDistinct", testAllocationCausesRemainDistinct},
       {"testAdmissionRespectsPriorityBeforeHashOrder", testAdmissionRespectsPriorityBeforeHashOrder},

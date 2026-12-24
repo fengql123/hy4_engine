@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): dev/tests/engine/ProtocolPeer.cpp at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+// Derived from Splash (Apache-2.0): dev/tests/engine/ProtocolPeer.cpp at upstream commit d40c250f. Modified for the Hy4 engine.
 #include "ProtocolPeer.hpp"
 
 #include <algorithm>

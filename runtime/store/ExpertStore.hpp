@@ -7,27 +7,39 @@
 #include "model/ElasticPool.hpp"
 #include "model/WeightMemory.hpp"
 #include "model/SsdReaders.hpp"
-#include "store/ReadStream.hpp"
 #include <cstdlib>
 #include <span>
 #include <string_view>
 
 namespace splash::prefetch {
 
+// Where an expert's record is in its file, and the slot that takes it. Slots begin and end on the drive's blocks and
+// keep the record's place in its first one: a read of whole blocks goes straight from the drive to the slot, any other
+// through the page cache.
+struct Record {
+    static constexpr uint64_t block=4096;
+    std::shared_ptr<const model::WeightSource> file;
+    uint64_t offset{};
+    size_t bytes{};
+    size_t lead() const {return offset%block;}
+    size_t slotBytes() const {return bytes?(bytes+lead()+block-1)/block*block:0;}
+};
 struct StorePlan {
     std::vector<uint32_t> sizes;
     std::vector<uint64_t> chunks;
-    uint32_t largest{}, places{}, slotBlock=1;
+    uint32_t largest{};
     uint64_t fixedBytes{}, floorBytes{}, capBytes{};
-    static StorePlan make(const format::Manifest &,uint64_t cap,uint64_t maxBuffer,uint32_t places);
+    static StorePlan make(const format::Manifest &,uint64_t cap,uint64_t maxBuffer);
 };
 struct LayerBuffers {
     metal::MetalBuffer descriptors, items, addresses;
 };
+// Bytes, but for the last two lines. A routed expert (demand) was resident before its layer's forecast (hit), was read
+// ahead (used; ready: had landed by then) or is read now, a miss. speculative: every read ahead, routed or not.
 struct StoreCounters {
-    uint64_t demand{}, hit{}, read{}, staged{}, misses{}, evictions{}, retries{};
+    uint64_t demand{}, hit{}, read{}, speculative{}, used{}, ready{};
+    uint64_t misses{}, inTime{}, late{}, evictions{}, retries{};
     uint64_t routedMacs{};
-    uint64_t speculative{},ready{},direct{},used{};
 };
 
 // Single writer at a graph host step. Only state() may overlap a load.
@@ -35,7 +47,7 @@ struct StoreCounters {
 class ExpertStore final : public model::ElasticPool,public model::WeightMemory {
 public:
     ExpertStore(metal::MetalBackend &,model::SsdReaders &,const format::Manifest &,
-                StorePlan,Config config=Config::environment(),bool retain=true);
+                StorePlan,bool retain=true);
     ~ExpertStore() override;
     static constexpr uint32_t cycleRows=32; // Splash staging policy
     const LayerBuffers &buffers(uint32_t layer) const { return tables.at(layer); }
@@ -50,15 +62,11 @@ public:
         return result;
     }
     struct Miss {
-        double begin{}, end{}, copyStart{}, copyEnd{}, worker{}, copies{};
+        double begin{}, end{};
         uint32_t layer{};
         double returned{},resumed{};
     };
     bool ledger=std::getenv("HY4_LEDGER")!=nullptr;
-    // HY4_AHEAD_ADAPT=1, default off: learned read-ahead depth (AheadAdapt.hpp). The runtime reports each
-    // decode pass's store stall (aheadPass); the forecast reads a ranked proposal only while AheadAdapt::read agrees.
-    bool adapting() const { return adapt!=nullptr; }
-    void aheadPass(double stallMs);
     std::vector<Miss> waits;
     std::vector<metal::HostStepTiming> hostSteps;
     void annotate(uint32_t layer,const metal::HostStepTiming &t) {
@@ -73,18 +81,31 @@ public:
     // whole command, or one layer range of a prefill command that runs in
     // passes (BatchPlan::passes); commit names the end it reached.
     void beginStep(bool decode,bool newPrompt,uint32_t rows,bool warmup=false,uint32_t first=1);
-    void prime(const std::filesystem::path &);
-    void captureRows() { rowTrace.resize(trace.size()); }
+    // Between commands, while the engine has nothing to do: reads experts into the places that are still empty (after a
+    // start, a restore or growth), some at a time, so that the next prompt finds them. `wake` is called once those have
+    // landed, on a reader's thread, for the next call. The next step ends it, and nothing is evicted for it.
+    void fill(const std::function<void()> &wake);
     model::SsdReaders &ssdReaders() const noexcept {return readers;}
-    void guess(uint32_t layer,std::span<const uint32_t> ids,uint32_t depth,bool sure=false);
-    void predict(uint32_t layer,std::span<const uint32_t> ids,std::span<const float> weights,
-                 std::span<const float> logits,std::span<const float> bias,bool sure=false);
-    void readBlockAhead(uint32_t layer);
-    // The callback sees the pinned resident addresses while the missing
-    // slots are being read. It must join its GPU work before returning.
-    void route(uint32_t layer,std::span<const uint32_t> ids,
-               const std::function<void()> &runAhead={});
-    bool canRunAhead() const {return stream.streamed();}
+    // While layer - 1 computes, or while route() waits for its experts: starts the reads of the experts of `layer` that are
+    // not resident, each straight into its slot, those the forecast names (ids, weights: route() of the rows on the
+    // streams before `layer`; in a prompt those it names twice) by the weight they carry; without a forecast every one, as
+    // a prompt chunk of many rows routes them all.
+    void readAhead(uint32_t layer,std::span<const uint32_t> ids={},std::span<const float> weights={});
+    // Returns once every expert of ids is in its slot, its address in the layer's table. `beside`, called if some are
+    // and some are not, sees the addresses of the first while the others are read (0). It must join its GPU work before
+    // it returns. `meanwhile`, called next if some still have not landed, is work that would else follow the route.
+    void route(uint32_t layer,std::span<const uint32_t> ids,const std::function<void()> &beside={},
+               const std::function<void()> &meanwhile={});
+    // A prompt's layer load in two halves. The first gives every routed expert its slot and starts the reads of those
+    // missing: buffers(layer).addresses then holds the resident ones, 0 for the rest. The second returns once all are
+    // there. The GPU may use the resident ones in between; what runs after the second half finds all of them in
+    // loadAddresses(), which nothing uses before it. The layer's own table takes the rest up at the next host step
+    // the GPU waits for: a line of it that the GPU reads is not written.
+    void routeBegin(uint32_t layer,std::span<const uint32_t> ids);
+    void routeEnd(uint32_t layer);
+    const metal::MetalBuffer &loadAddresses() const {return loadTable;}
+    // The experts that the last load of `layer` routed, each once.
+    std::span<const uint32_t> routed(uint32_t layer) const {return trace.at(layer);}
     void commit(uint32_t tokens,::hy4::RouteRecorder *recorder=nullptr,uint32_t end=0);
     bool released() const noexcept override { return live.load()==0; }
     void release() override;
@@ -94,6 +115,30 @@ public:
     // a subsequent routed command without observing partially filled slots.
     StoreCounters completed() const {return published;}
     StoreCounters decodeBytes() const {return decoded;}
+    // At startup the governor has admitted whole layers up to its current
+    // limit. Subdivide only the next unit, so growing KV can reclaim the
+    // extra space one extent at a time. All new units still need admission.
+    bool fitGrowth(uint64_t room,uint64_t extentBytes) {
+        const uint64_t available=room&~uint64_t(16383);
+        const uint64_t nextBytes=pool.nextGrowth();
+        if (available<plan.largest || available>=nextBytes) return false;
+        const uint64_t unit=(std::max<uint64_t>(plan.largest,extentBytes)+16383)&~uint64_t(16383);
+        std::vector<uint64_t> parts;
+        auto left=available;
+        while (left>=unit+plan.largest) {
+            parts.push_back(unit);
+            left-=unit;
+        }
+        parts.insert(parts.begin(),left);
+        parts.push_back(nextBytes-available);
+        const auto at=pool.liveChunks();
+        chunks.reserve(plan.chunks.size()+parts.size()-1);
+        plan.chunks.reserve(plan.chunks.size()+parts.size()-1);
+        pool.splitGrowth(parts);
+        plan.chunks[at]=parts.front();
+        plan.chunks.insert(plan.chunks.begin()+at+1,parts.begin()+1,parts.end());
+        return true;
+    }
     model::PoolState state() const override;
     uint64_t release(uint64_t bytes) override;
     metal::AllocationResult grow(const metal::AllocationAdmission &) override;
@@ -102,74 +147,69 @@ private:
     metal::MetalBackend &gpu;
     model::SsdReaders &readers;
     const format::Manifest &file;
-    const StorePlan plan;
+    StorePlan plan;
     Pool pool;
-    ReadStream stream;
-    std::shared_ptr<model::SsdReaders::Batch> batch;
-    std::vector<float> scores,margins;
-    struct ForecastTotals { uint64_t count{},hit{},bytes{},used{}; };
-    std::array<std::array<ForecastTotals,16>,2> calibration{};
-    uint32_t forecastLayer{};
-    bool collect=std::getenv("HY4_FORECAST_STATS")!=nullptr;
-    double marginFloor=-1,historyFloor=INFINITY;
-    uint64_t budget=UINT64_MAX,remaining=0;
-    void accountForecast(uint32_t layer);
-    std::vector<uint8_t> frequent;
+    std::vector<float> scores;
+    // Pins the experts of ids, makes them all resident but for their reads, and leaves those missing in `pending`;
+    // `absent`: these and those whose read ahead has yet to land.
+    void admit(uint32_t layer,std::span<const uint32_t> ids);
+    size_t absent{};
     std::vector<uint32_t> names;
-    void startAhead();
-    void stopAhead();
-    // Hy4: a long prompt chunk's next-layer experts read straight
-    // into free store slots (ExpertCache::placeAhead) while this layer
-    // computes, beyond the staging places. HY4_PREFILL_DIRECT=0 turns it off.
-    struct DirectRead { uint32_t expert; Record request; std::span<uint8_t> out; uint64_t bytes; };
-    bool directAhead=!std::getenv("HY4_PREFILL_DIRECT") || std::string_view(std::getenv("HY4_PREFILL_DIRECT"))!="0";
-    // when no free slot fits, read-ahead takes the recycler's
-    // next prompt-entry victims. On by default: TTFT -2.4 s at
-    // 8,192 and -7.4 s at 32,768 against at most 1.5% of warm decode.
-    // HY4_PREFILL_DIRECT_EVICT=0 turns it off.
-    bool directEvict=!std::getenv("HY4_PREFILL_DIRECT_EVICT") ||
-                     std::string_view(std::getenv("HY4_PREFILL_DIRECT_EVICT"))!="0";
-    // on by default (stall 2.44 against 3.05 s); HY4_PROMPT_NEXT_GUARD=0 turns it off.
-    bool promptGuard=!std::getenv("HY4_PROMPT_NEXT_GUARD") ||
-                     std::string_view(std::getenv("HY4_PROMPT_NEXT_GUARD"))!="0";
-    std::shared_ptr<model::SsdReaders::Batch> direct;
-    std::vector<DirectRead> directReads;
-    std::vector<uint8_t> directMark;
-    uint32_t directLayer{},markLayer{};
-    // Waits for (use) or stops the direct reads, publishes the slots that
-    // landed and gives back the others.
-    void finishDirect(bool use);
+    // Reads into slots, oldest first: those of a layer's missing experts, and those ahead for the next layer
+    // (readAhead). The layer reads ahead were started for ends them: what no reader took yet gives its slot back, and
+    // what it did not route may still land later (settle), its slot reserved until then.
+    struct Loading {
+        struct Read { uint32_t expert; Record request; std::span<uint8_t> out; size_t bytes; };
+        uint32_t layer{};
+        std::vector<Read> reads;
+        std::vector<uint8_t> open; // whether the read still holds a slot to publish
+        size_t parts{1}; // the tasks that make up a read
+        std::shared_ptr<model::SsdReaders::Batch> batch;
+        bool ended(size_t read) const;
+        bool failed(size_t read) const;
+        void await(size_t read) const;
+    };
+    std::vector<std::shared_ptr<Loading>> loading;
+    // The reads of the layer between its two halves (routeBegin), if any.
+    std::shared_ptr<Loading> awaited;
+    Loading::Read readInto(uint32_t layer,uint32_t e);
+    std::shared_ptr<Loading> load(uint32_t layer,std::vector<Loading::Read> reads,unsigned atOnce,size_t parts=1,
+                                  const std::function<void()> &landed={});
+    // How many of the parts of the layers' experts fill() went through.
+    uint32_t filled{};
+    // The two halves of a load: slots for all and the reads of those missing begun; all of them there.
+    void begin(uint32_t layer,std::span<const uint32_t> ids);
+    void end(uint32_t layer);
+    // The layer whose own address table the GPU may be reading: what was read for it is not published yet.
+    uint32_t running{};
+    // The experts of aheadLayer read ahead for it, which are no hits.
+    std::vector<uint8_t> aheadMark;
+    uint32_t aheadLayer{};
+    void haltAhead();
+    // Whether every expert `layer` routed has landed; awaitRouted waits for those that have not.
+    bool landed(uint32_t layer) const;
+    void awaitRouted(uint32_t layer);
+    // Publishes the slots of the reads that landed, gives back those that failed; `all`: once every read taken ended.
+    void settle(bool all);
+    void settle(Loading &,size_t read);
     std::vector<metal::MetalBuffer> chunks;
     std::vector<LayerBuffers> tables;
-    std::vector<std::vector<uint32_t>> trace,rowTrace;
+    metal::MetalBuffer loadTable;
+    std::vector<std::vector<uint32_t>> trace;
     std::vector<uint32_t> pending;
-    std::vector<uint8_t> seen;
+    std::vector<uint32_t> seen; // the tokens of this layer load that picked each expert
     std::atomic<size_t> live{};
     StoreCounters counts,published,decoded,base;
     uint64_t step{};
     uint32_t rows{}, next{}, first{1};
-    // The end of a prompt pass whose forecast or read-ahead of that layer
-    // may still be in the stream: the command's next pass keeps it, any
-    // other step drops it first.
+    // The end of a prompt pass, whose read-ahead of that layer may still
+    // run: the command's next pass keeps it, any other step ends it first.
     uint32_t heldEnd{};
     bool decode{}, newPrompt{}, warmup{}, retain;
-    bool speculativeReads{};
     bool countWork=std::getenv("HY4_DISPATCH_PROFILE")!=nullptr;
-    // STALL (HY4_STALL_LOG=1, diagnostic only): per decode pass, each miss by
-    // what the stream held for it (ReadStream::Found), whether this pass
-    // forecast it, whether it was evicted in the last 3 steps; split layers.
-    struct StallPass {
-        uint64_t miss{}, kind[4]{}, dropped{}, recent{}, layers{}, split{}, widest{};
-        double lead{}, age{}, lateAge{};
-    };
-    const bool stallLog=std::getenv("HY4_STALL_LOG")!=nullptr;
-    StallPass stallPass;
-    uint64_t stallEvictions{};
-    std::vector<uint64_t> predictedAt,evictedAt;
-    size_t stallIndex(uint32_t layer,uint32_t e) const { return size_t(layer)*seen.size()+e; }
     Record record(uint32_t layer,uint32_t e) const;
-    std::unique_ptr<AheadAdapt> adapt;
     uint64_t *addresses(uint32_t layer) const;
+    uint64_t slotAddress(uint32_t layer,uint32_t e) const;
     void evict(uint32_t block,uint32_t e) noexcept;
     void publish();
     void allocate();

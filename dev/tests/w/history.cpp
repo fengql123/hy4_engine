@@ -89,7 +89,7 @@ int main(int argc,char **argv) try {
     auto m=format::Manifest::load(root);
     auto &d=m.descriptor;
     metal::MetalBackend gpu;
-    auto policy=metal::WeightPolicy::select(gpu.capabilities(),false);
+    auto policy=metal::WeightPolicy::select(gpu.capabilities());
     auto tile=w::tileCapacity(policy);
     std::vector<metal::ExpertProgram> programs;
     for (auto &[layer,l]:m.experts) programs.push_back({layer,l.hidden,l.definitions()});
@@ -98,7 +98,7 @@ int main(int argc,char **argv) try {
     w::Products products(gpu,m,tile);
     w::Weights weights(gpu,m,products,tile,131072+chunk);
     constexpr uint64_t limit=35ull<<30;
-    auto plan=prefetch::StorePlan::make(m,limit,gpu.capabilities().maxBufferLengthBytes,128);
+    auto plan=prefetch::StorePlan::make(m,limit,gpu.capabilities().maxBufferLengthBytes);
     prefetch::ExpertStore store(gpu,readers,m,plan);
     w::Target target(gpu,weights,products,store,root,tile);
     auto layout=w::pagesFor(m);
@@ -132,7 +132,6 @@ int main(int argc,char **argv) try {
         restored+=chunk;
     }
     check(prep || restored==history,"prepare this history first");
-    if (autoStore) store.prime("install/prime.txt");
     using Instrument=metal::BackendInstrumentation;
     auto run=[&](unsigned start,unsigned rows,int trial,bool isolate) {
         bool decode=rows<=16;
@@ -150,6 +149,7 @@ int main(int argc,char **argv) try {
         auto timing=ticket.wait();
         store.commit(prep?rows:0);
         auto t3=Clock::now();
+
         auto c=store.counters();
         if (isolate) {
             auto prof=Instrument::takeDispatchProfile(gpu);

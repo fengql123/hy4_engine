@@ -1,4 +1,4 @@
-# Derived from Splash (Apache-2.0): install/assembly.py at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+# Derived from Splash (Apache-2.0): install/assembly.py at upstream commit d40c250f. Modified for the Hy4 engine.
 """Local Hy4 installation. The native loader checks the tensor directory."""
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,9 +26,9 @@ class Hy4:
     sampling = Sampling()
 
 
-# manifest.json of the public weights, https://huggingface.co/fql/Hy4-flash-1.9bit-Metal
-MANIFEST_SHA256 = "245aa66efde612b81880c9d380618dd39d3e9d000a668dddf93ca114d16eb804"
-DESCRIPTOR = Path(__file__).resolve().parents[1] / "build" / "f4s.json"
+# manifest.json of the weights this engine reads, https://huggingface.co/fql/Hy4-flash-1.9bit-Metal
+MANIFEST_SHA256 = "332bb9e8b9bed863e04def94193512acc9c8a08f673a6b2b30611e22caa639c9"
+DESCRIPTOR = Path(__file__).resolve().parents[1] / "build" / "hy4.json"
 
 
 def read_manifest(root):
@@ -36,10 +36,11 @@ def read_manifest(root):
 
     data = (root / "manifest.json").read_bytes()
     if sha256(data).hexdigest() != MANIFEST_SHA256:
-        raise ModelError("Expected the installed F4s manifest")
+        raise ModelError("These are not the weights this engine reads. Download the current files of "
+                         "https://huggingface.co/fql/Hy4-flash-1.9bit-Metal, an earlier version does not load.")
     manifest = json.loads(data)
-    if manifest["name"] != "f4s":
-        raise ModelError("Invalid F4s manifest identity")
+    if manifest["name"] != "hy4-flash-packed":
+        raise ModelError("Invalid Hy4 manifest identity")
     return manifest
 
 
@@ -57,7 +58,7 @@ def inventory(root, manifest):
             raise ModelError(f"{name}: invalid payload or size")
         files[name] = [info.st_size, info.st_mtime_ns, info.st_ino, info.st_dev]
     if len(files) != manifest["parts"] or sum(v[0] for v in files.values()) != manifest["total_bytes"]:
-        raise ModelError("Incomplete F4s file set")
+        raise ModelError("Incomplete Hy4 file set")
     return files
 
 
@@ -65,11 +66,11 @@ def inspect():
     try:
         descriptor = json.loads(DESCRIPTOR.read_bytes())
         if descriptor["manifest_sha256"] != MANIFEST_SHA256:
-            raise ModelError("Installation descriptor is not for F4s")
+            raise ModelError("Run python -m install with the directory of the Hy4-flash weights")
         root = Path(descriptor["root"]).resolve(strict=True)
         manifest = read_manifest(root)
         if descriptor["files"] != inventory(root, manifest):
-            raise ModelError("Installed F4s payloads changed, verify the installation again")
+            raise ModelError("Installed Hy4 payloads changed, verify the installation again")
         tokenizer = json.loads((root / "tokenizer/tokenizer.json").read_bytes())
         ids = set(tokenizer["model"]["vocab"].values())
         ids.update(t["id"] for t in tokenizer["added_tokens"])

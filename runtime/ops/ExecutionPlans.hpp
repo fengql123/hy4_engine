@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): runtime/ops/ExecutionPlans.hpp at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+// Derived from Splash (Apache-2.0): runtime/ops/ExecutionPlans.hpp at upstream commit d40c250f. Modified for the Hy4 engine.
 #pragma once
 #include "format/Manifest.hpp"
 #include "metal/MetalBackend.hpp"
@@ -13,28 +13,28 @@ struct ExecutionPlans {
     std::vector<uint32_t> prefillRowClasses() const {
         std::vector<uint32_t> first;
         std::vector<std::string> last;
-        std::set<std::array<uint32_t,3>> shapes;
+        std::set<std::array<uint32_t,5>> shapes;
         for (auto &[name,a]:manifest.matrices) if (a.n)
-            shapes.insert({a.in,a.out,a.blockOut});
+            shapes.insert({a.in,a.out,a.blockOut,a.readout,a.rateCode()});
         for (uint32_t rows=1;rows<=capacity;++rows) {
             std::vector<std::string> keys;
             const auto &d=manifest.descriptor;
-            auto router=policy.router(rows,false,d.hidden,d.experts);
+            auto router=policy.router(rows,d.hidden,d.experts);
             keys.push_back(router.function+"/"+std::to_string(router.splits));
-            for (auto [k,n,block]:shapes) {
-                auto t=policy.trunk(k,n,block,rows);
+            for (auto [k,n,block,readout,rate]:shapes) {
+                auto t=policy.trunk(k,n,block,rows,readout,rate);
                 keys.push_back(t.function+"/"+std::to_string(t.splits));
             }
             for (auto &[layer,e]:manifest.experts) {
                 auto t=policy.expert(layer,rows);
-                keys.emplace_back(t.narrow&&!t.direct?"narrow":policy.product(t,rows));
+                keys.emplace_back(t.narrow&&!t.direct?"narrow":policy.product(t));
             }
             if (keys!=last) first.push_back(rows);
             last=std::move(keys);
         }
         return first;
     }
-    std::pair<size_t,size_t> prepare(metal::MetalBackend &gpu,bool directInput) const {
+    std::pair<size_t,size_t> prepare(metal::MetalBackend &gpu) const {
         std::vector<metal::ComputeDispatch> plans;
         std::set<std::pair<std::string,std::vector<uint32_t>>> seen;
         auto warm=[&](std::string name,std::vector<uint32_t> constants={}) {
@@ -57,60 +57,53 @@ struct ExecutionPlans {
             for (auto rows:all) {
                 auto t=policy.expert(layer,rows);
                 std::vector<uint32_t> fc(t.constants.begin(),t.constants.end());
-                if (policy.foldExpert && t.narrow) {
-                    warm(prefix+"e_gprep",fc);
-                    for (auto op:{"e_gum_rg","e_downr_rg"}) warm(prefix+op+std::to_string(t.group),fc);
-                }
                 if (!t.direct) warm(prefix+(t.narrow?"e_group":"e_wide"),fc);
-                for (auto head:{"e_prep","e_mid","e_reduce"}) warm(prefix+head,fc);
-                for (auto head:{"e_gu_","e_down_"})
-                    warm(prefix+head+policy.product(t,rows),fc);
-            }
-            // The exact odd-row specialisation hy4/Products.cpp dispatches for layers below 18 at 3-5 rows (verify
-            // blocks): not a prefill row class, so it was compiled by a fresh engine's first verify pass (17 layers x
-            // 2 products, 1.1-1.5 s with a cold shader cache; KV8_K.md).
-            for (uint32_t rows=3;rows<=5;++rows) {
-                auto t=policy.expert(layer,rows);
-                if (!(policy.exactOddRows && layer<18 && t.shortProduct)) continue;
-                std::vector<uint32_t> fc(t.constants.begin(),t.constants.end());
-                if (fc.size()<4) continue;
-                std::vector<uint32_t> odd{fc[0],fc[1],fc[2],fc[3],1};
-                for (auto head:{"e_gu_","e_down_"}) warm(prefix+head+policy.product(t,rows),odd);
+                for (auto head:{"e_prep","e_mid","e_prep_at","e_mid_at","e_reduce"}) warm(prefix+head,fc);
+                if (layer<18 && rows>=3 && t.shortProduct) fc.push_back(1);
+                for (auto head:{"e_gu_","e_down_"}) warm(prefix+head+policy.product(t),fc);
             }
         }
         for (auto &[key,a]:manifest.matrices) {
             if (a.scaleGroup) {
                 for (auto rows:all) {
-                    auto r=policy.router(rows,false,a.in,a.out);
+                    auto r=policy.router(rows,a.in,a.out);
                     if (r.splits) {
                         warm(r.function);
                         warm("trunk/r10sum");
                     } else warm(r.function,{0,0,0,0});
-                    if (directInput) warm(policy.router(rows,true,a.in,a.out).function,{0,0,0,0,1});
                 }
                 continue;
             }
             // The decode-step kv_b products (Target.cpp directKV): one exact specialisation per verify width.
-            if (key.find("kv_b_proj")!=std::string::npos)
+            if (key.find("kv_b_proj")!=std::string::npos) {
+                warm("trunk/t_kvb_unpack",a.constants());
                 for (auto rows:all) if (metal::WeightPolicy::packedKV(rows))
                     for (auto head:{"trunk/t_kvb_key_","trunk/t_kvb_value_"})
-                        warm(head+std::to_string(rows),{a.rateCode(),a.mult,a.mask,a.blockOut});
-            // the t_kvb_mma heights of the decode rows at or past HY4_KVB_ROWS.
-            if (key.find("kv_b_proj")!=std::string::npos && policy.kvbRows)
+                        warm(head+std::to_string(rows),a.constants());
+            }
+            // All matrix heights can occur in a short prompt or verification.
+            if (key.find("kv_b_proj")!=std::string::npos)
                 for (uint32_t h:{8u,16u,24u,32u}) for (auto side:{"_key_","_value_"})
-                    warm(std::string(policy.kvbFrag && h<=16 ? "trunk/t_kvb_mmd" : "trunk/t_kvb_mma")+side+std::to_string(h),
-                         {a.rateCode(),a.mult,a.mask,a.blockOut});
-            if (!a.n) continue;
+                    warm(std::string(h<=16 ? "trunk/t_kvb_mmd" : "trunk/t_kvb_mma")+side+std::to_string(h),
+                         a.constants());
+            // The prompt tiles' kv_b product of tokens into the window ring (Target.cpp windowAttention).
+            if (key.find("kv_b_proj")!=std::string::npos)
+                for (auto name:{"trunk/t_xout_ring","trunk/tf16_ring_64_16"}) warm(name,a.constants());
+            if (!a.n || a.group=="embedding") continue;
             if (a.mixGroup) warm("trunk/t3_premix",{a.mixGroup});
+            // The vocabulary as the drafter reads it (hy4/Target.cpp draft).
+            if (a.readout) {
+                for (uint32_t rows=1;rows<=8;++rows) warm("trunk/draft_sketch_"+std::to_string(rows),a.constants());
+                for (auto name:{"trunk/t_stage","trunk/draft_gather"}) warm(name,a.constants());
+                warm("trunk/draft_pick");
+            }
             for (auto rows:all) {
-                auto t=policy.trunk(a.in,a.out,a.blockOut,rows);
-                std::vector<uint32_t> fc{a.rateCode(),a.mult,a.mask,a.blockOut};
+                // The tile the products dispatch (hy4/Products.cpp linear): the rate selects a measured kernel.
+                auto t=policy.trunk(a.in,a.out,a.blockOut,rows,a.readout,a.rateCode());
+                const bool staged=t.rows==1 && t.function.starts_with("t_staged_");
+                auto fc=a.constants();
                 warm("trunk/"+t.function,fc);
-                if (!a.readout && policy.stagedVector(a.in,a.out,rows)) warm("trunk/t_stage",fc);
-                // hy4/Products.cpp's exact 3-row gate product.
-                if (rows==3 && policy.exactOddRows && a.in==3072 && a.rateCode()==304 && a.group=="linear_gate" &&
-                    a.blockOut==128 && (a.out==8192 || a.out==16384) && t.rows==1)
-                    warm("trunk/t_staged_3",fc);
+                if (staged) warm("trunk/t_stage",fc);
                 if (rows<=8 && a.group=="q_a+kv_a" && a.out==1024)
                     warm("trunk/t_qkv_"+std::to_string(policy.vectorRows(rows)),fc);
                 if (rows<=8 && a.group=="shared")
@@ -118,10 +111,6 @@ struct ExecutionPlans {
                 if (t.rows>1) {
                     warm("trunk/t_xprep",fc);
                     if (!t.fused) warm("trunk/t_xout",fc);
-                } else if (directInput && !a.mixGroup) {
-                    fc.push_back(1);
-                    warm("trunk/"+t.function,fc);
-                    if (!a.readout && policy.stagedVector(a.in,a.out,rows)) warm("trunk/t_stage",fc);
                 }
             }
         }

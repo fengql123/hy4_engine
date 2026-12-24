@@ -4,7 +4,7 @@
 #include <string>
 
 namespace splash::engine {
-// The status wire schema retains the upstream split counters. F4s leaves them off.
+// The status wire schema retains the upstream split counters. Hy4 leaves them off.
 struct AneFfnSnapshot {
   // Off: the start left the GPU alone; Split: the split serves; Stopped: it
   // stopped while serving, and the GPU runs alone until the engine restarts.

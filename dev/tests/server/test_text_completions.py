@@ -1,4 +1,4 @@
-# Derived from Splash (Apache-2.0): dev/tests/server/test_text_completions.py at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+# Derived from Splash (Apache-2.0): dev/tests/server/test_text_completions.py at upstream commit d40c250f. Modified for the Hy4 engine.
 import http.client
 import json
 import time
@@ -65,7 +65,7 @@ class TextCompletionTests(unittest.TestCase):
         return harness, runtime
 
     def complete(self, harness, **fields):
-        body = {"model": "f4s", "prompt": "once upon a time", **fields}
+        body = {"model": "hy4", "prompt": "once upon a time", **fields}
         status, _, payload = harness.request("POST", "/v1/completions", body)
         return status, json.loads(payload)
 
@@ -75,7 +75,7 @@ class TextCompletionTests(unittest.TestCase):
         self.assertEqual(status, 200, response)
         self.assertTrue(response["id"].startswith("cmpl-"))
         self.assertEqual(response["object"], "text_completion")
-        self.assertEqual(response["model"], "f4s")
+        self.assertEqual(response["model"], "hy4")
         # The text keeps its think delimiter: nothing splits reasoning out.
         self.assertEqual(
             response["choices"],
@@ -122,7 +122,7 @@ class TextCompletionTests(unittest.TestCase):
     def test_stream_sends_text_completion_chunks_usage_and_done(self):
         harness, _ = self.harness(Plan([[14], [15]], reason="length"))
         body = {
-            "model": "f4s",
+            "model": "hy4",
             "prompt": "once upon a time",
             "stream": True,
             "stream_options": {"include_usage": True},
@@ -158,7 +158,7 @@ class TextCompletionTests(unittest.TestCase):
         harness, _ = self.harness(Plan([[4]]))
         for options in ({}, {"stream_options": None}, {"stream_options": {}}):
             with self.subTest(options=options):
-                body = {"model": "f4s", "prompt": "once", "stream": True}
+                body = {"model": "hy4", "prompt": "once", "stream": True}
                 status, _, payload = harness.request(
                     "POST", "/v1/completions", {**body, **options}
                 )
@@ -314,14 +314,14 @@ class TextCompletionTests(unittest.TestCase):
             api_key="test", base_url=f"http://{host}:{port}/v1", max_retries=0
         ) as client:
             completion = client.completions.create(
-                model="f4s", prompt="once upon a time", max_tokens=4
+                model="hy4", prompt="once upon a time", max_tokens=4
             )
             self.assertEqual(completion.choices[0].text, "first second\n")
             self.assertEqual(completion.choices[0].finish_reason, "stop")
             self.assertEqual(completion.usage.completion_tokens, 2)
             chunks = list(
                 client.completions.create(
-                    model="f4s",
+                    model="hy4",
                     prompt=[14, 15],
                     max_tokens=4,
                     stream=True,

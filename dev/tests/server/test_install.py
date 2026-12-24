@@ -12,14 +12,14 @@ from install.__main__ import install
 class InstallTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=Path(__file__).parent)))
-        self.descriptor = self.root / "build/f4s.json"
+        self.descriptor = self.root / "build/hy4.json"
         self.enterContext(patch.object(assembly, "DESCRIPTOR", self.descriptor))
         self.payload = self.root / "pack/expert"
         self.payload.parent.mkdir()
         self.payload.write_bytes(b"abc")
         self.manifest = self.root / "manifest.json"
         self.manifest.write_text(json.dumps({
-            "name": "f4s", "parts": 1, "total_bytes": 3,
+            "name": "hy4-flash-packed", "parts": 1, "total_bytes": 3,
             "files": [{"path": "pack/expert", "bytes": 3, "sha256": hashlib.sha256(b"abc").hexdigest()}]
         }))
         digest = hashlib.sha256(self.manifest.read_bytes()).hexdigest()
@@ -32,7 +32,7 @@ class InstallTest(unittest.TestCase):
     def test_publish_and_refuse_changed_payload(self):
         install(self.root)
         root, identity, size = assembly.inspect()
-        self.assertEqual((root, identity.name, size), (self.root, "f4s", 1))
+        self.assertEqual((root, identity.name, size), (self.root, "hy4-flash-packed", 1))
         prior = self.descriptor.read_bytes()
         self.payload.write_bytes(b"bad")
         with self.assertRaisesRegex(assembly.ModelError, "SHA-256"):
@@ -49,6 +49,16 @@ class InstallTest(unittest.TestCase):
             assembly.inspect()
         with self.assertRaises(assembly.ModelError):
             install(self.root)
+
+    def test_require_packed_identity_even_with_matching_digest(self):
+        data = json.loads(self.manifest.read_bytes())
+        data["name"] = "other"
+        self.manifest.write_text(json.dumps(data))
+        digest = hashlib.sha256(self.manifest.read_bytes()).hexdigest()
+        with patch.object(assembly, "MANIFEST_SHA256", digest):
+            with self.assertRaisesRegex(assembly.ModelError, "identity"):
+                install(self.root)
+        self.assertFalse(self.descriptor.exists())
 
     def test_reject_link(self):
         self.payload.rename(self.root / "elsewhere")

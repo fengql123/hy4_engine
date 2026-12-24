@@ -23,6 +23,7 @@
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 using namespace splash;
@@ -813,13 +814,15 @@ void testTakeNeverExceedsPeek(uint32_t plainSeeds, uint32_t windowedSeeds) {
             << " and " << shortNoWrite << " of those needing no write, each Pending, Trims or Netted)\n";
 }
 
-// a prompt chunk's next-layer read-ahead into a full expert
-// store (hy4::ExpertCache::placeAheadEvict) never evicts a slot pinned by the
-// layer on the GPU, one of the current or the next layer, or a counted
-// (decode) resident whose score is not zero; what it places is resident.
+// A prompt's read-ahead of the next layer's experts into a full store
+// (hy4::ExpertCache::placeAhead) never evicts a slot of the layer on the GPU,
+// one of the next layer, or one whose read has yet to land. What it
+// places is resident, and neither the layers in between nor later placements
+// take its slot before its read landed. A fill of the empty places
+// (placeFree) evicts nothing.
 // Random stores, decode steps and prompt chunks over the layers.
-void testReadAheadNeverEvictsPinnedOrScored(uint32_t seeds) {
-  uint64_t evicted = 0, placed = 0, refused = 0;
+void testReadAheadPlacement(uint32_t seeds) {
+  uint64_t evicted = 0, placed = 0, refused = 0, late = 0, filled = 0;
   for (uint32_t seed = 1; seed <= seeds; ++seed) {
     std::mt19937 random(seed);
     const uint32_t layers = 3 + random() % 6, width = 16 + random() % 48;
@@ -832,6 +835,7 @@ void testReadAheadNeverEvictsPinnedOrScored(uint32_t seeds) {
     const uint64_t chunk = std::max<uint64_t>(total / (2 + random() % 4), 4 * 4096 * uint64_t{width});
     const std::vector<uint64_t> chunks{chunk};
     hy4::ExpertCache cache(sizes, width, chunks);
+    const std::string where = "seed " + std::to_string(seed) + ": ";
     const auto routes = [&](uint32_t layer, uint32_t count) {
       std::vector<uint32_t> ids;
       for (uint32_t e = 0; e < width && ids.size() < count; ++e)
@@ -839,57 +843,87 @@ void testReadAheadNeverEvictsPinnedOrScored(uint32_t seeds) {
           ids.push_back(e);
       return ids;
     };
-    auto none = [](uint32_t, uint32_t) noexcept {};
+    // Slots whose reads have yet to land.
+    std::vector<uint8_t> reading(layers * width);
+    const auto taken = [&](uint32_t b, uint32_t x) {
+      require(!reading[b * width + x], where + "a slot was evicted before its read landed");
+      ++evicted;
+    };
     for (int step = 0; step < 40; ++step) {
+      // Between steps the empty places are filled (placeFree): what is resident stays, until nothing more fits.
+      if (step % 8 == 0) {
+        std::vector<uint32_t> held;
+        for (uint32_t i = 0; i < layers * width; ++i)
+          if (cache.lookup(i / width, i % width) != hy4::ExpertCache::none)
+            held.push_back(i);
+        for (uint32_t i = 0; i < layers * width; ++i)
+          if (cache.placeFree(i / width, i % width) != hy4::ExpertCache::none) {
+            ++filled;
+            reading[i] = 1;
+          }
+        for (const uint32_t i : held)
+          require(cache.lookup(i / width, i % width) != hy4::ExpertCache::none, where + "a fill took a resident's place");
+        for (uint32_t i = 0; i < layers * width; ++i)
+          require(cache.placeFree(i / width, i % width) == hy4::ExpertCache::none, where + "a fill ended early");
+      }
       const bool decode = random() % 3 == 0;
-      cache.beginStep(decode, !decode && random() % 4 == 0, decode ? 1 : 2048);
+      cache.beginStep(decode, decode ? 1 : 2048);
       for (uint32_t layer = 0; layer < layers; ++layer) {
+        // Reads land at any time.
+        for (uint32_t i = 0; i < layers * width; ++i)
+          if (reading[i] && random() % 4 == 0) {
+            reading[i] = 0;
+            cache.landed(i / width, i % width);
+          }
         const std::vector<uint32_t> ids = routes(layer, decode ? 4 : width);
-        cache.beginLayer(layer, ids);
-        std::span<const hy4::ExpertCache::Placement> load = cache.admit(none);
-        if (std::ranges::any_of(load, [](const auto &x) { return x.slot == hy4::ExpertCache::none; }))
-          load = cache.retryCold(none);
+        std::vector<uint32_t> picks(width);
+        for (const uint32_t e : ids)
+          picks[e] = 1 + random() % 5;
+        cache.beginLayer(layer, ids, picks);
+        std::span<const hy4::ExpertCache::Placement> load = cache.admit(taken);
+        if (std::ranges::any_of(load, [](const auto &x) { return x.slot == hy4::ExpertCache::none; })) {
+          // As ExpertStore::route: a cold plan waits for every read.
+          for (uint32_t i = 0; i < layers * width; ++i)
+            if (std::exchange(reading[i], 0))
+              cache.landed(i / width, i % width);
+          load = cache.retryCold(taken);
+        }
+        for (const auto &x : load)
+          if (x.hit && reading[layer * width + x.expert])
+            ++late;
         if (decode || layer + 1 == layers)
           continue;
-        // Read ahead every missing expert of the next layer, as ExpertStore::readBlockAhead.
         const uint32_t next = layer + 1;
-        std::vector<double> scored(layers * width, 0.0);
-        for (uint32_t b = 0; b < layers; ++b)
-          for (uint32_t e = 0; e < width; ++e)
-            if (sizes[b * width + e] && cache.lookup(b, e) != hy4::ExpertCache::none)
-              scored[b * width + e] = cache.affinity(b, e);
         for (uint32_t e = 0; e < width; ++e) {
           if (!sizes[next * width + e] || cache.lookup(next, e) != hy4::ExpertCache::none)
             continue;
           const auto check = [&](uint32_t b, uint32_t x) {
-            require(b != layer && b != next, "seed " + std::to_string(seed) + ": read-ahead evicted an expert of "
-                                                 "layer " + std::to_string(b) + " while layer " +
-                                                 std::to_string(layer) + " ran");
-            require(std::ranges::find(ids, x) == ids.end() || b != layer, "read-ahead evicted a pinned slot");
-            require(scored[b * width + x] == 0.0, "seed " + std::to_string(seed) +
-                                                      ": read-ahead evicted a scored decode resident");
-            ++evicted;
+            require(b != next, where + "read-ahead evicted an expert of the layer it reads for");
+            require(b != layer, where + "read-ahead evicted an expert of the layer on the GPU");
+            taken(b, x);
           };
-          const auto slot = cache.placeAheadEvict(next, e, check);
+          const auto slot = cache.placeAhead(next, e, check);
           if (slot == hy4::ExpertCache::none) {
             ++refused;
             continue;
           }
-          require(cache.lookup(next, e) == slot, "a read-ahead placement is not resident");
+          require(cache.lookup(next, e) == slot, where + "a read-ahead placement is not resident");
           ++placed;
           if (random() % 5 == 0)
-            cache.discard(next, e);  // a read that did not land (finishDirect)
+            cache.discard(next, e);  // a read no reader took
+          else
+            reading[next * width + e] = 1;
         }
         for (const auto &x : load)
           require(x.slot == hy4::ExpertCache::none || cache.lookup(layer, x.expert) == x.slot,
-                  "read-ahead moved a pinned slot");
+                  where + "read-ahead moved a pinned slot");
       }
     }
   }
-  require(evicted > 0, "read-ahead eviction never ran");
+  require(evicted > 0 && late > 0, "read-ahead eviction or a routed slot still being read never happened");
   std::cout << "expert read-ahead runs ok: " << seeds << " seeds, " << placed << " placed, " << evicted
-            << " evicted (all zero-score prompt entries outside the current and next layer), " << refused
-            << " found no slot\n";
+            << " evicted (none of the layer on the GPU, of the next one or still being read), " << late
+            << " routed while still being read, " << refused << " found no slot; " << filled << " filled empty places\n";
 }
 
 } // namespace
@@ -905,7 +939,7 @@ int main(int argc, char **argv) {
     const uint32_t windowedSeeds = argc == 3 ? static_cast<uint32_t>(std::stoul(argv[2])) : 400u;
     testRandomRuns(plainSeeds, windowedSeeds);
     testTakeNeverExceedsPeek(plainSeeds, windowedSeeds);
-    testReadAheadNeverEvictsPinnedOrScored(200);
+    testReadAheadPlacement(200);
     std::cout << "cache property tests passed\n";
     return 0;
   } catch (const std::exception &error) {

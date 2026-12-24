@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): dev/tests/engine/memory_ledger_test.cpp at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+// Derived from Splash (Apache-2.0): dev/tests/engine/memory_ledger_test.cpp at upstream commit d40c250f. Modified for the Hy4 engine.
 // The memory ledger and the governor's rule over it: accounts, claims and the room they hold, the host rule,
 // free(), available(), growth and the control pass, on fakes.
 
@@ -821,6 +821,8 @@ void testTakeRightsTable() {
                              .supersedes = true, .kvGrowth = true};
   ClaimSpec immediate = everything;
   immediate.timing = NeedTiming::Immediate;
+  ClaimSpec packed = immediate;
+  packed.packedTrim = true;
   ClaimSpec start = everything;
   start.cls = ClaimClass::Start;
   ClaimSpec optional = immediate;
@@ -859,6 +861,10 @@ void testTakeRightsTable() {
        {.units = true, .waitsForWrites = false, .waitsForLandings = false, .inUse = false, .certainReuse = Reuse::All,
         .reserves = Reserves::NextExtent, .rebuiltPools = false, .storeAboveFloor = false, .passCommand = false,
         .convertLane = 0}},
+      {"in service, immediate packed trim", rights(packed),
+       {.units = true, .certainReuse = Reuse::All, .reserves = Reserves::NextExtent, .storeAboveFloor = true}},
+      {"packed trim refused by the host", rights(packed, {.bytes = kMiB, .hostRefused = true}),
+       rights(immediate, {.bytes = kMiB, .hostRefused = true})},
       {"start", rights(start, {.bytes = kMiB, .kv = true}),
        {.units = true, .waitsForWrites = true, .waitsForLandings = true, .inUse = false, .certainReuse = Reuse::All,
         .reserves = Reserves::NextExtent, .rebuiltPools = true, .storeAboveFloor = true, .passCommand = false,

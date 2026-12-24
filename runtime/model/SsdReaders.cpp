@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): runtime/model/SsdReaders.cpp at upstream commit d40c250f. Unchanged.
+// Derived from Splash (Apache-2.0): runtime/model/SsdReaders.cpp at upstream commit d40c250f. Modified for the Hy4 engine.
 #include "model/SsdReaders.hpp"
 
 #include <pthread/qos.h>
@@ -18,7 +18,12 @@ void SsdReaders::Batch::end(size_t index, std::exception_ptr failure) {
     const std::lock_guard lock(mutex_);
     failures_.emplace_back(index, std::move(failure));
   }
-  ends_[index].store(true, std::memory_order_release);
+  // Sequentially consistent, as await()'s count and check: either this sees the waiter or the waiter sees the end.
+  ends_[index].store(true);
+  if (awaited_.load()) {
+    { const std::lock_guard lock(mutex_); }
+    changed_.notify_all();
+  }
   const size_t done = done_.fetch_add(1, std::memory_order_acq_rel) + 1;
   // stop() may lower the limit to the tasks taken after this check; it then
   // finds them all done itself.
@@ -39,6 +44,16 @@ void SsdReaders::Batch::wait() {
     const size_t limit = limit_.load(std::memory_order_acquire);
     return done_.load(std::memory_order_acquire) == limit && (limit < count_ || !ended_ || endedReturned_);
   });
+}
+
+void SsdReaders::Batch::await(size_t index) {
+  if (ended(index)) return;
+  awaited_.fetch_add(1);
+  {
+    std::unique_lock lock(mutex_);
+    changed_.wait(lock, [&] { return ends_[index].load(); });
+  }
+  awaited_.fetch_sub(1);
 }
 
 bool SsdReaders::Batch::failed(size_t index) const {

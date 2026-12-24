@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): dev/tests/engine/native_loop_weights_test.cpp at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+// Derived from Splash (Apache-2.0): dev/tests/engine/native_loop_weights_test.cpp at upstream commit d40c250f. Modified for the Hy4 engine.
 #include "ClaimScope.hpp"
 #include "LoopFixture.hpp"
 #include "ProtocolPeer.hpp"

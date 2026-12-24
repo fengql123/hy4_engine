@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): runtime/engine/NativeRuntime.hpp at upstream commit d40c250f. Unchanged.
+// Derived from Splash (Apache-2.0): runtime/engine/NativeRuntime.hpp at upstream commit d40c250f. Modified for the Hy4 engine.
 #pragma once
 
 #include "AwakeClock.hpp"
@@ -102,6 +102,8 @@ public:
   [[nodiscard]] bool commandInFlight() const noexcept {
     return core_.commandInFlight();
   }
+  // No request is waiting, running or draining (Engine::idle).
+  [[nodiscard]] bool idle() const noexcept { return core_.idle(); }
   // How long FdTransport may block in poll(2): until the engine's next timed
   // event (Engine::nextWakeupMilliseconds), a refused restore's retry among
   // them, without a limit when it has none.

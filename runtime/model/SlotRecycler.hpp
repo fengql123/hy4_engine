@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): runtime/model/SlotRecycler.hpp at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+// Derived from Splash (Apache-2.0): runtime/model/SlotRecycler.hpp at upstream commit d40c250f. Modified for the Hy4 engine.
 #pragma once
 
 // The order the slots of a store are recycled in, and which key each holds:

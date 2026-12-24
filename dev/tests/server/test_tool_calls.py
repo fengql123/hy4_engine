@@ -1,4 +1,4 @@
-# Derived from Splash (Apache-2.0): dev/tests/server/test_tool_calls.py at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+# Derived from Splash (Apache-2.0): dev/tests/server/test_tool_calls.py at upstream commit d40c250f. Modified for the Hy4 engine.
 import sys
 import json
 import time
@@ -271,7 +271,7 @@ class ToolCallTests(HarnessTestCase):
             max_retries=0,
         ) as client:
             chat = client.chat.completions.create(
-                model="f4s",
+                model="hy4",
                 messages=[{"role": "user", "content": "hello"}],
                 tools=chat_tools,
                 extra_body={"reasoning_effort": "none"},
@@ -280,7 +280,7 @@ class ToolCallTests(HarnessTestCase):
             chat_deltas = []
             finish_reasons = []
             for chunk in client.chat.completions.create(
-                model="f4s",
+                model="hy4",
                 messages=[{"role": "user", "content": "hello"}],
                 tools=chat_tools,
                 stream=True,
@@ -312,7 +312,7 @@ class ToolCallTests(HarnessTestCase):
             self.assertEqual(finish_reasons[-1], "tool_calls")
 
             response = client.responses.create(
-                model="f4s",
+                model="hy4",
                 input="hello",
                 tools=responses_tools,
                 reasoning={"effort": "none"},
@@ -322,7 +322,7 @@ class ToolCallTests(HarnessTestCase):
             )
             response_events = list(
                 client.responses.create(
-                    model="f4s",
+                    model="hy4",
                     input="hello",
                     tools=responses_tools,
                     reasoning={"effort": "none"},
@@ -489,9 +489,12 @@ class ToolCallTests(HarnessTestCase):
         self.assertNotIn("<tool_call>", payload.decode())
 
     def test_streaming_tool_tags_out_of_the_template_layout_stay_text(self):
-        # Calls read as the chat template lays them out; tags written without
-        # its newlines are text, which streams as written.
-        harness = self.harness(FakeRuntime(Plan([[14], [8]])))
+        # A plain XML tool tag lacks Hy4's :opensource suffix. Newlines
+        # are optional in Hy4 and cannot distinguish a call from text.
+        tokenizer = FakeTokenizer()
+        tokenizer.fragments[40] = tokenizer.fragments[8].replace(":opensource", "")
+        tokenizer.backend_tokenizer = byte_backend(tokenizer.fragments)
+        harness = self.harness(FakeRuntime(Plan([[14], [40]])), tokenizer=tokenizer)
         status, _, payload = harness.request(
             "POST",
             "/v1/chat/completions",
@@ -512,7 +515,7 @@ class ToolCallTests(HarnessTestCase):
         ]
         self.assertEqual(
             "".join(delta.get("content") or "" for delta in deltas),
-            "first " + FakeTokenizer().fragments[8],
+            "first " + tokenizer.fragments[40],
         )
         self.assertFalse(any(delta.get("tool_calls") for delta in deltas))
         self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "stop")

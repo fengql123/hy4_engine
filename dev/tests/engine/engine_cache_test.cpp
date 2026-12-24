@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): dev/tests/engine/engine_cache_test.cpp at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+// Derived from Splash (Apache-2.0): dev/tests/engine/engine_cache_test.cpp at upstream commit d40c250f. Modified for the Hy4 engine.
 #include "Checked.hpp"
 #include "MemoryPasses.hpp"
 #include "TestCache.hpp"
@@ -6672,15 +6672,15 @@ private:
   uint64_t unitBytes_;
 };
 
-// A claim of `bytes` that can wait, for in-service work that reaches what is in use.
-FreeResult claimBytes(engine::MemoryLedger &ledger, uint64_t bytes) {
-  const engine::ClaimId id = ledger.open(test::kInServiceGrowth);
+// A claim of `bytes` that can wait, by default for in-service work that reaches what is in use.
+FreeResult claimBytes(engine::MemoryLedger &ledger, uint64_t bytes, ClaimSpec spec = test::kInServiceGrowth) {
+  const engine::ClaimId id = ledger.open(spec);
   const FreeResult freed = ledger.free(id, {.bytes = bytes}, 0, MemoryPressure::Normal);
   ledger.close(id);
   return freed;
 }
 
-// A claim that can wait takes the units in the one order: the cache that frees now, a pool that
+// A start that can wait takes the units in the one order: the cache that frees now, a pool that
 // costs only its rebuild, then the cache that needs a write, and the store after them. A newer
 // copied leaf meets an extent's need while an older leaf a state on the SSD needs, without a copy,
 // stays; the next need takes the arena, still without a write, and the one after demotes the older
@@ -6709,13 +6709,13 @@ void testClaimTakesCopiedCacheThenRebuiltPoolsThenWrites() {
   static_cast<void>(ledger.addPool(store));
   const auto inMemory = [&](uint64_t block) { return cache.residentChainPages({&block, 1}) != 0; };
   const uint64_t demotions = tier.demotions;
-  require(claimBytes(ledger, 100).outcome == FreeOutcome::Met && tier.demotions == demotions && !inMemory(newer) &&
+  require(claimBytes(ledger, 100, {.cls = ClaimClass::Start}).outcome == FreeOutcome::Met && tier.demotions == demotions && !inMemory(newer) &&
               inMemory(older) && arena.units && store.units,
           "a claim that can wait took more than the copied leaf that met its need");
-  require(claimBytes(ledger, 100).outcome == FreeOutcome::Met && tier.demotions == demotions && inMemory(older) &&
+  require(claimBytes(ledger, 100, {.cls = ClaimClass::Start}).outcome == FreeOutcome::Met && tier.demotions == demotions && inMemory(older) &&
               !arena.units && store.units,
           "a claim demoted a leaf before it took the pool that costs only its rebuild");
-  const FreeResult freed = claimBytes(ledger, 100);
+  const FreeResult freed = claimBytes(ledger, 100, {.cls = ClaimClass::Start});
   require(freed.outcome == FreeOutcome::Pending && tier.demotions == demotions + 1 && store.units &&
               freed.laterBytes == 100,
           "a claim took the store before it demoted the older leaf");

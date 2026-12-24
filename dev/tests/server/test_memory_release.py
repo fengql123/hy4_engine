@@ -1,4 +1,4 @@
-# Derived from Splash (Apache-2.0): dev/tests/server/test_memory_release.py at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+# Derived from Splash (Apache-2.0): dev/tests/server/test_memory_release.py at upstream commit d40c250f. Modified for the Hy4 engine.
 """POST /v1/memory/release over HTTP: a request takes no fields, and the answer
 says whether the engine gave its weights back."""
 

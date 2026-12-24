@@ -1,15 +1,12 @@
 # Environment switches
 
-The defaults are the recommended settings. The switches exist for comparisons and debugging. Set them before starting the
-server. The source describes many more switches, next to the code that reads them.
+We recommend the defaults. Set any overrides before starting the server. The benchmark and logging controls include
+`HY4_BENCH_*`, `HY4_PASS_STATS` and `HY4_LEDGER`. The remote cache has its own [settings in RemoteTier.cpp](../runtime/remote/RemoteTier.cpp).
 
-## Drafting
+## Routing
 
 | Switch | Values | Default | Effect |
 |---|---|---|---|
-| `HY4_PASS_CHOOSER` | `adaptive`, `split`, `model`, `splash`, `argmax` | `adaptive` | How each pass picks the tokens to verify. The others are earlier rules kept for comparison. |
-| `HY4_DRAFT_INDEX_SHARE` | `0`, `1` | `1` | `1`: the drafter attends to the keys the target's indexer selected, as it was trained. `0`: it attends to the whole history. Up to 2,048 tokens both are the same. |
-| `HY4_DRAFT_BATCH` | `0`, `1` | `1` | One drafter pass for all requests that draft. |
 | `HY4_EXPERT_BIAS` | `0` to `2` | off | Same as `--expert-cache-bias`. Lossy. |
 
 ## Memory and SSD
@@ -17,7 +14,6 @@ server. The source describes many more switches, next to the code that reads the
 | Switch | Values | Default | Effect |
 |---|---|---|---|
 | `HY4_KV_OLD` | `pack4`, `int8` | `pack4` | How tokens are kept once they left every sliding window: 4-bit codes, or the 8-bit page as it is. |
-| `HY4_FORECAST` | `on`, `off`, `auto` | `on` | Read ahead what the next layer's router predicts. |
 | `HY4_START_SHED` | `0`, `1` | `0` | `1`: a waiting request may take expert cache memory without waiting for a pending cache write. |
 
 ## Kernels
@@ -25,6 +21,10 @@ server. The source describes many more switches, next to the code that reads the
 | Switch | Values | Default | Effect |
 |---|---|---|---|
 | `HY4_KERNEL_SELECT` | `measured`, `compiled` | `measured` | Time the alternative kernels on this GPU, or use the compiled-in choice. |
+| `HY4_KERNEL_TABLE` | path | per-build cache | Read and save the device calibration at this path. Only a matching device, OS, executable, manifest and row configuration can reuse it. |
+| `HY4_KERNEL_RECALIBRATE` | `0`, `1` | `0` | Measure again at startup even if the cache matches. |
+
+The [manifest of the weights](weights.md) fixes the codebooks. Kernel selection changes the product implementation. Different kernels can round a sum differently. For reproducible token comparisons in `backend-benchmark`, use the same kernel choices and set `HY4_PASS_FORCE_ROWS` to the same positive row count on both runs. The benchmark caps this at the available rows for each request. The server’s adaptive chooser learns from timing and may verify a different number of rows on a repeat run.
 
 ## HTTP and harness settings
 

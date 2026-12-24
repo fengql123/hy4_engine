@@ -1,4 +1,4 @@
-# Derived from Splash (Apache-2.0): server/tokenization.py at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+# Derived from Splash (Apache-2.0): server/tokenization.py at upstream commit d40c250f. Modified for the Hy4 engine.
 """Prompt tokenization: a rendered prompt's tokens, in which only the text
 the chat template wrote reads as a token the tokenizer adds, and bounded token
 reuse at literal chat-message boundaries."""

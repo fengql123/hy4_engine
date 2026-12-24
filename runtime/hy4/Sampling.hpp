@@ -1,5 +1,7 @@
 #pragma once
+#include "metal/kernels/hy4/draw.h"
 #include "model/Model.hpp"
+#include <optional>
 #include <random>
 #include <unordered_map>
 
@@ -13,6 +15,13 @@ struct Sampling {
     std::vector<uint32_t> mask;
     uint32_t generated{}, closing{};
     void begin(const ModelRequest &r);
-    uint32_t next(std::span<const float> logits);
+    // How the GPU draws the token at place `at` of the sequence (draw.h), if the request takes one of the whole softmax or
+    // the best: no penalty, no mask, no cut of the distribution.
+    std::optional<Hy4Draw> draw(uint32_t at) const;
+    // The next token: the one the GPU drew, or the one of place `at` drawn here from the row's logits.
+    uint32_t take(uint32_t drawn);
+    uint32_t next(std::span<const float> logits,uint32_t at);
+private:
+    uint32_t count(uint32_t token);
 };
 } // namespace splash::hy4

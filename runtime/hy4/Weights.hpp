@@ -154,7 +154,7 @@ struct Weights {
 // read-ahead half of every layer's row cache (prefetching): the memory ledger
 // gives it to a start or a lane's growth before any expert store chunk, and
 // grows it back when room returns. Released, the caches hold one chunk's rows
-// and prefetches stop; rows() reads what is missing as without prefetching.
+// and prefetches stop; staging reads what is missing as without prefetching.
 class Hy4TokenHistoryTables final : public model::ElasticPool {
 public:
   explicit Hy4TokenHistoryTables(const std::filesystem::path &checkpoint, bool probe=false,
@@ -163,23 +163,14 @@ public:
   ~Hy4TokenHistoryTables();
   using Reader=std::function<void(uint32_t,std::span<const uint32_t>,std::span<uint16_t>)>;
   void readMissing(Reader);
-  // The rows of the tokens at positions [first, first + count) of `tokens` (a sequence's tokens from its
-  // start) in layer `layer`, bf16 [count][16][96] into `rows`, and each one's mask (0 at the pad token).
-  void rows(uint32_t layer, std::span<const int32_t> lookup, std::span<const uint32_t> tokens, uint64_t first,
-            uint32_t count, uint16_t *rows, uint32_t *mask) const;
-  // The rows of explicit n-grams (x_t, x_{t-1}, x_{t-2}, the pad token before a sequence's start).
-  void rows(uint32_t layer, std::span<const int32_t> lookup, std::span<const std::array<uint32_t, 3>> histories,
-            uint16_t *rows, uint32_t *mask) const;
-  // starts reading, on the SSD readers and below any stage, the rows a later rows() of positions
-  // [first, first + count) of `tokens` takes (SparseRowStore::prefetch: a hint, returns at once). On by default
-  // (HY4_HISTORY_PREFETCH=0 turns it off); with it the cache holds a second chunk.
+  // Start reading the rows of a later stage on the SSD readers, below any stage in progress.
+  // This hint for [first, first + count) returns at once. The cache holds a second chunk.
   void prefetch(uint32_t layer, std::span<const int32_t> lookup, std::span<const uint32_t> tokens, uint64_t first,
                 uint32_t count) const;
-  static bool prefetching();
-  // HOST: the n-grams of positions [first, first + count) of `tokens` (rows() takes them so).
+  // The n-grams of positions [first, first + count) of the sequence.
   [[nodiscard]] std::vector<std::array<uint32_t, 3>> histories(std::span<const uint32_t> tokens, uint64_t first,
                                                                uint32_t count) const;
-  // HOST: one layer's rows of explicit n-grams into `rows` / `mask` (as rows() above); `adopt` first finishes
+  // HOST: one layer's rows of explicit n-grams into `rows` / `mask`; `adopt` first finishes
   // the prefetches in flight (SparseRowStore::stage).
   struct Job final {
     uint32_t layer = 0;

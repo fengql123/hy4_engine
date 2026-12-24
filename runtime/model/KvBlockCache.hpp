@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): runtime/model/KvBlockCache.hpp at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+// Derived from Splash (Apache-2.0): runtime/model/KvBlockCache.hpp at upstream commit d40c250f. Modified for the Hy4 engine.
 #pragma once
 
 // The hot block cache of spilled K/V: one cache, which every lane of a

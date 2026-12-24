@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): runtime/metal/CommandGraph.hpp at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+// Derived from Splash (Apache-2.0): runtime/metal/CommandGraph.hpp at upstream commit d40c250f. Modified for the Hy4 engine.
 #pragma once
 
 #include "MetalBackend.hpp"
@@ -22,8 +22,7 @@ namespace splash::metal {
 // it against another agent or the CPU (EventStep); MetalBackend splits a
 // command into Metal command buffers at its event signals and host steps.
 // Buffers bind at indices 0..n-1; an optional parameter struct binds at
-// index n and is copied into graph-owned storage until submission, and an
-// optional address table (addresses()) binds at the index after them.
+// index n and is copied into graph-owned storage until submission.
 class CommandGraph final {
 public:
   static constexpr uint32_t kDefaultThreads = 256;
@@ -64,17 +63,6 @@ public:
     dispatches_.back().indirectThreadgroups = std::move(grid);
   }
 
-  // Gives the last dispatch the GPU addresses of `buffers` as a table at the
-  // index after its parameter struct (ComputeDispatch::addresses), which it
-  // reads, or reads and writes when `writes`.
-  void addresses(std::shared_ptr<const std::vector<MetalBuffer>> buffers, bool writes = false) {
-    if (dispatches_.empty()) throw std::logic_error("an address table needs a dispatch");
-    if (!buffers || buffers->empty()) throw std::invalid_argument("an address table needs a buffer");
-    ComputeDispatch &dispatch = dispatches_.back();
-    dispatch.addresses = {static_cast<uint32_t>(dispatch.buffers.size() + dispatch.bytes.size()), std::move(buffers),
-                          writes};
-  }
-
   // Binds `textures` to the last dispatch at texture indices 0 up (ComputeDispatch::textures).
   void textures(std::vector<MetalTexture> textures) {
     if (dispatches_.empty()) throw std::logic_error("textures need a dispatch");
@@ -109,9 +97,8 @@ public:
   // Event steps after the dispatches added so far (EventStep): signal once
   // all earlier work has completed, or hold all later work until the event
   // reaches value.
-  void signal(SharedEvent event, uint64_t value, EventStep::Mark mark=EventStep::Mark::None) {
+  void signal(SharedEvent event, uint64_t value) {
     step(std::move(event), value, EventStep::Kind::Signal);
-    events_.back().mark=mark;
   }
   void wait(SharedEvent event, uint64_t value) {
     step(std::move(event), value, EventStep::Kind::Wait);
@@ -135,7 +122,7 @@ public:
     events_[step].beside = dispatches_.size() - before;
   }
 
-  // HY4_CC_GUESS_BESIDE: called from a host step's `beside`, after the dispatches it added so far, which then
+  // Called from a host step's `beside`, after the dispatches it added so far, which then
   // signal `event` with `value` once they end (EventStep::besideSignal).
   void besideSignal(SharedEvent event, uint64_t value) {
     if (events_.empty() || events_.back().kind != EventStep::Kind::Host)
@@ -147,7 +134,7 @@ public:
     host.besideValue = value;
   }
 
-  // HY4_CC_RUNAHEAD: the dispatches `add` adds, encoded into `buffer`
+  // The dispatches `add` adds, encoded into `buffer`
   // apart from the command and never committed by the backend
   // (EventStep::Kind::Held, HeldBuffer). Nothing when `add` adds none.
   void held(std::shared_ptr<HeldBuffer> buffer, const std::function<void()> &add) {

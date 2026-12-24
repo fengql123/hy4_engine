@@ -1,4 +1,4 @@
-"""Verify the shipped F4s files in place and atomically publish their location."""
+"""Verify the Hy4-flash weights and save their location."""
 import argparse
 import hashlib
 import json
@@ -19,7 +19,7 @@ def install(directory):
         if digest != entry["sha256"]:
             raise assembly.ModelError(f"{path}: SHA-256 mismatch")
     if before != assembly.inventory(root, assembly.read_manifest(root)):
-        raise assembly.ModelError("F4s files changed during verification")
+        raise assembly.ModelError("Hy4 files changed during verification")
     descriptor = assembly.DESCRIPTOR
     descriptor.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(mode="w", dir=descriptor.parent, delete=False) as tmp:
@@ -42,7 +42,7 @@ def main():
         install(args.directory)
     except (OSError, assembly.ModelError) as error:
         parser.error(str(error))
-    print(f"Verified F4s, wrote {assembly.DESCRIPTOR}")
+    print(f"Verified the Hy4-flash weights. Wrote {assembly.DESCRIPTOR}")
 
 
 if __name__ == "__main__":

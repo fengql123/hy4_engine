@@ -21,23 +21,6 @@ KernelTable::KernelTable() {
     if (s == "compiled") mode_ = false;
     else if (s != "measured") throw std::invalid_argument("HY4_KERNEL_SELECT must be compiled or measured");
   }
-  // Check runs only: HY4_KERNEL_FORCE=trunk:N,router:N,expert:N,kvb:N forces a family's variant
-  // code everywhere it applies (the seed elsewhere).
-  if (const char *v = std::getenv("HY4_KERNEL_FORCE"); v && *v) {
-    std::stringstream in(v);
-    std::string item;
-    while (std::getline(in, item, ',')) {
-      const auto colon = item.find(':');
-      if (colon == std::string::npos) throw std::invalid_argument("HY4_KERNEL_FORCE item without ':'");
-      const std::string name = item.substr(0, colon);
-      const auto code = int16_t(std::strtol(item.c_str() + colon + 1, nullptr, 0));
-      const KernelFamily f = name == "trunk" ? KernelFamily::Trunk : name == "router" ? KernelFamily::Router
-                             : name == "expert" ? KernelFamily::Expert : name == "kvb" ? KernelFamily::KvB
-                             : throw std::invalid_argument("HY4_KERNEL_FORCE family " + name);
-      force_[uint32_t(f)] = code;
-      forced_ = forced_ || code != 0;
-    }
-  }
 }
 
 void KernelTable::set(uint64_t unit, uint32_t rows, int16_t variant) {
@@ -74,7 +57,7 @@ bool KernelTable::load(const std::string &path, const std::string &fingerprint) 
   std::ifstream in(path);
   if (!in) return false;
   std::string tag, version, print;
-  if (!(in >> tag >> version) || tag != "HY4KTABLE" || version != "1") return false;
+  if (!(in >> tag >> version) || tag != "HY4KTABLE" || version != "2") return false;
   in.ignore(1);
   if (!std::getline(in, print) || print != fingerprint) return false;
   std::vector<Entry> read;
@@ -97,7 +80,7 @@ bool KernelTable::save(const std::string &path, const std::string &fingerprint) 
   {
     std::ofstream out(temporary);
     if (!out) return false;
-    out << "HY4KTABLE 1\n" << fingerprint << "\n";
+    out << "HY4KTABLE 2\n" << fingerprint << "\n";
     for (const auto &e : entries_) {
       char unit[20];
       std::snprintf(unit, sizeof unit, "%016llx", (unsigned long long)e.unit);

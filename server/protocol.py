@@ -1,4 +1,4 @@
-# Derived from Splash (Apache-2.0): server/protocol.py at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+# Derived from Splash (Apache-2.0): server/protocol.py at upstream commit d40c250f. Modified for the Hy4 engine.
 """The server's side of the Splash native protocol.
 
 It encodes client frames and decodes engine events; ``runtime/engine/

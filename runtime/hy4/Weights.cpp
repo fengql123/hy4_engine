@@ -6,7 +6,7 @@ namespace splash::hy4 {
 using metal::BufferStorage;
 using metal::DispatchSize;
 
-Weights::Weights(MetalBackend &gpu,const format::Manifest &m,Products &products,uint32_t tileRows,uint32_t context) {
+Weights::Weights(MetalBackend &gpu,const format::Manifest &m,Products &,uint32_t tileRows,uint32_t context) {
     auto &d=m.descriptor;
     auto &l=layout;
     l.layers=d.layers; l.hiddenSize=d.hidden; l.vocabularySize=d.vocabulary;
@@ -15,7 +15,7 @@ Weights::Weights(MetalBackend &gpu,const format::Manifest &m,Products &products,
     l.sparseLayers=d.sparseLayers; l.tokenHistoryLayers=d.tokenHistoryLayers;
     l.intermediateSize=m.matrices.at("model.layers.0.mlp.gate_proj.weight").out;
     if (!d.picks || !d.queryRank || !d.sparseHeads || !d.denseHeads)
-        throw std::invalid_argument("missing F4s text configuration");
+        throw std::invalid_argument("missing Hy4 text configuration");
     l.queryRank=d.queryRank; l.sparseQueryHeads=d.sparseHeads; l.attentionQueryHeads=d.denseHeads;
     l.expertsPerToken=d.picks; l.slidingWindow=d.window;
     l.padToken=d.pad; l.bosToken=d.bos;
@@ -70,38 +70,6 @@ Weights::Weights(MetalBackend &gpu,const format::Manifest &m,Products &products,
         if (m.tensors.contains(base+".bias")) result.bias=raw(base+".bias");
         return result;
     };
-    // P1 decodeDense: apply the exact packed product to basis vectors,
-    // transpose to [out,in] and round once to bfloat for absorbed MLA.
-    auto absorb=[&](Hy4Projection &p) {
-        auto k=p.inputs,n=p.outputs;
-        if (k!=HY4_LATENT) throw std::runtime_error("KV latent width");
-        auto eye=gpu.allocateBuffer(4ull*k*k,BufferStorage::Shared,"KV identity");
-        auto values=static_cast<float *>(eye.contents());
-        std::fill_n(values,k*k,0.f);
-        for (uint32_t i=0;i<k;++i) values[i*k+i]=1;
-        // Decoding the basis columns once at startup must be independent
-        // of the prefill tile selected for user prompts.
-        auto policy=metal::WeightPolicy::select(gpu.capabilities(),false);
-        auto block=std::min(tileRows,policy.stripRows);
-        auto y=gpu.allocateBuffer(4ull*block*n,BufferStorage::Private,"KV columns");
-        p.weights=gpu.allocateBuffer(2ull*k*n,BufferStorage::Private,"absorbed KV");
-        CommandGraph graph;
-        for (uint32_t i=0;i<k;i+=block) {
-            auto r=std::min(k-i,block);
-            products.linear(graph,*p.encoded,gpu.view(eye,4ull*k*i,4ull*k*r),y,r);
-            graph.add("f4s_transpose",{y,p.weights},std::array<uint32_t,4>{n,k,i,0},
-                      {(n+255)/256,r,1});
-        }
-        auto ticket=gpu.submitCommandAsync(graph.command());
-        (void)ticket.wait();
-        // Keep the original panels for the Apple9 verification products. Prefill still
-        // uses the expanded weights, so both allocations enter admission.
-        const auto &a=*p.encoded->matrix;
-        if (!policy.directKV || !p1Arithmetic() ||
-            k!=512 || n%896 || a.n!=96 || a.blockIn!=128 || a.blockOut!=128 ||
-            a.stagger || a.mixGroup || a.scaleGroup || a.mask!=0x8f808f80)
-            p.encoded.reset();
-    };
     auto hyper=[&](const std::string &base) {
         return Hy4HyperWeights{fp(base+"fn"),fp(base+"base"),fp(base+"scale")};
     };
@@ -110,7 +78,11 @@ Weights::Weights(MetalBackend &gpu,const format::Manifest &m,Products &products,
         a.queryNorm=fp(att+"q_a_layernorm.weight");
         a.kvA=proj(att+"kv_a_proj_with_mqa"); a.kvB=proj(att+"kv_b_proj");
         if (a.kvB.outputs!=l.queryHeads(i)*HY4_KV_B_ROWS) throw std::runtime_error("KV layout");
-        absorb(a.kvB);
+        if (!a.kvB.encoded || a.kvB.inputs!=HY4_LATENT || a.kvB.outputs%128)
+            throw std::runtime_error("invalid packed KV geometry");
+        const auto &kv=*a.kvB.encoded->matrix;
+        if (kv.blockIn!=128 || kv.blockOut!=128 || kv.mixGroup || kv.scaleGroup)
+            throw std::runtime_error("invalid packed KV transform");
         a.kvNorm=fp(att+"kv_a_layernorm.weight");
         a.gate=proj(att+"linear_gate"); a.output=proj(att+"o_proj");
         a.postNorm=fp(att+"post_proj_norm.weight"); a.sinks=fp(att+"learnable_sink_param");

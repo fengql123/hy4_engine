@@ -1,4 +1,4 @@
-# Derived from Splash (Apache-2.0): dev/tests/server/test_latency_metrics.py at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+# Derived from Splash (Apache-2.0): dev/tests/server/test_latency_metrics.py at upstream commit d40c250f. Modified for the Hy4 engine.
 import concurrent.futures
 import math
 import time

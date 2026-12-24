@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): runtime/metal/abi/ExecutionGeometry.h at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+// Derived from Splash (Apache-2.0): runtime/metal/abi/ExecutionGeometry.h at upstream commit d40c250f. Modified for the Hy4 engine.
 #pragma once
 
 // C/Metal ABI constants shared by host and shader compilation. Compile-time
@@ -14,16 +14,7 @@
   (SPLASH_TARGET_VERIFY_ROWS - 1u)
 #define SPLASH_MAXIMUM_PHYSICAL_KV_TOKENS                                  \
   (SPLASH_MAXIMUM_CONTEXT_TOKENS + SPLASH_SPECULATIVE_SCRATCH_TOKENS)
-// the most request lanes is a build option (make HY4_LANES=16; the backend passes the host's value to the
-// Metal compiler as HY4_LANES). 8 by default; 8 to 16. Above 8 the lane-batched kernels reach their lanes' buffers
-// through an address table only (HY4_LANE_TABLE, hy4/Target.cpp): one bound buffer a lane holds 8.
-#ifndef HY4_LANES
-#define HY4_LANES 8
-#endif
-#define SPLASH_MAXIMUM_BATCH_WIDTH ((HY4_LANES) + 0u)
-#if HY4_LANES < 8 || HY4_LANES > 16
-#error "HY4_LANES must be 8 to 16"
-#endif
+#define SPLASH_MAXIMUM_BATCH_WIDTH ((8) + 0u)
 // The lanes a runtime runs unless its start asks for others: Splash 1.7.0's
 // four, whose memory and context a default start keeps. More
 // lanes cost each a lane state, its arenas' share and, past four, context

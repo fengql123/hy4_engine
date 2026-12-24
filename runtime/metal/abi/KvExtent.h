@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): runtime/metal/abi/KvExtent.h at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+// Derived from Splash (Apache-2.0): runtime/metal/abi/KvExtent.h at upstream commit d40c250f. Modified for the Hy4 engine.
 #pragma once
 
 // Where KV pages live, shared by the host and the kernels. A pool's pages sit

@@ -1,4 +1,4 @@
-# Derived from Splash (Apache-2.0): dev/tests/server/test_http_boundaries.py at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+# Derived from Splash (Apache-2.0): dev/tests/server/test_http_boundaries.py at upstream commit d40c250f. Modified for the Hy4 engine.
 import http.client
 import io
 import json
@@ -219,7 +219,7 @@ class HttpBoundaryTests(HarnessTestCase):
         harness = Harness(FakeRuntime())
         self.addCleanup(harness.close)
         body = {
-            "model": "f4s",
+            "model": "hy4",
             "messages": [{"role": "user", "content": "Hi"}],
             "max_tokens": 1,
         }
@@ -299,13 +299,13 @@ class HttpBoundaryTests(HarnessTestCase):
         self.assertEqual(status, 200)
         self.assertTrue((request_id or "").startswith("req_"))
         body = json.loads(payload)
-        self.assertEqual(body["data"][0]["id"], "f4s")
-        self.assertEqual(body["models"][0]["name"], "f4s")
+        self.assertEqual(body["data"][0]["id"], "hy4")
+        self.assertEqual(body["models"][0]["name"], "hy4")
 
         # Encoded spellings of the route and model id resolve identically.
         for path in (
-            "/v1/models/f4s",
-            "/v1/models/test-%6Dodel",
+            "/v1/models/hy4",
+            "/v1/models/h%794",
             "/v1%2Fmodels",
             "/v1/models/../models",
         ):
@@ -344,10 +344,10 @@ class HttpBoundaryTests(HarnessTestCase):
             api.secrets, "token_hex", side_effect=("boot_a", "boot_b")
         ):
             first = make_frontend(
-                tokenizer, first_backend, "f4s", 128, 1, 2
+                tokenizer, first_backend, "hy4", 128, 1, 2
             )
             second = make_frontend(
-                tokenizer, second_backend, "f4s", 128, 1, 2
+                tokenizer, second_backend, "hy4", 128, 1, 2
             )
         first_job = first.prepare(chat_body(seed=1), deadline=FOREVER)
         second_job = second.prepare(chat_body(seed=1), deadline=FOREVER)
@@ -355,14 +355,14 @@ class HttpBoundaryTests(HarnessTestCase):
         self.assertNotEqual(first_job.public_id, second_job.public_id)
         result = backend_api.NativeResult("stop", 2, 1, 1, 1, 1)
         first_id = openai_dialect.completion_response(
-            "f4s",
+            "hy4",
             first_job,
             result,
             {"role": "assistant", "content": "x"},
             False,
         )["id"]
         second_id = openai_dialect.completion_response(
-            "f4s",
+            "hy4",
             second_job,
             result,
             {"role": "assistant", "content": "x"},
@@ -370,13 +370,13 @@ class HttpBoundaryTests(HarnessTestCase):
         )["id"]
         self.assertNotEqual(first_id, second_id)
         self.assertEqual(
-            openai_dialect.stream_chunk("f4s", first_job.public_id, 1, {})["id"],
+            openai_dialect.stream_chunk("hy4", first_job.public_id, 1, {})["id"],
             first_id,
         )
         first_job.created_at = 123
         with mock.patch.object(api.time, "time", return_value=999):
             response = responses_dialect.response_object(
-                "f4s",
+                "hy4",
                 first_job,
                 responses_dialect.Conversation(None, True, []),
                 "in_progress",
@@ -389,8 +389,8 @@ class HttpBoundaryTests(HarnessTestCase):
         status, _, payload = harness.request("GET", "/v1/models")
         self.assertEqual(status, 200)
         model = json.loads(payload)["data"][0]
-        self.assertEqual(model["id"], "f4s")
-        self.assertEqual(model["owned_by"], "splash")
+        self.assertEqual(model["id"], "hy4")
+        self.assertEqual(model["owned_by"], "hy4")
 
 
 if __name__ == "__main__":

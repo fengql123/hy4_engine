@@ -1,4 +1,4 @@
-# Derived from Splash (Apache-2.0): dev/tests/server/test_diagnostics.py at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+# Derived from Splash (Apache-2.0): dev/tests/server/test_diagnostics.py at upstream commit d40c250f. Modified for the Hy4 engine.
 import errno
 import io
 import json
@@ -319,7 +319,7 @@ class DiagnosticsTests(HarnessTestCase):
             status, _, payload = harness.request("POST", "/v1/chat/completions", body)
             self.assertEqual(status, 200, payload)
         status, _, payload = harness.request(
-            "POST", "/v1/completions", {"model": "f4s", "prompt": "Hi"}
+            "POST", "/v1/completions", {"model": "hy4", "prompt": "Hi"}
         )
         self.assertEqual(status, 200, payload)
         started = [record for record in records if record["outcome"] == "started"]
@@ -379,7 +379,7 @@ class DiagnosticsTests(HarnessTestCase):
         for template, said in (
             (None, "effort absent → low · thinking on"),
             (
-                reasoning_template(efforts=["none", "low", "medium"]),
+                reasoning_template(efforts=["no_think", "high"]),
                 "effort medium (chat_template_kwargs) · thinking on",
             ),
         ):

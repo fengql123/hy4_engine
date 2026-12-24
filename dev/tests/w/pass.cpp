@@ -19,13 +19,13 @@ int main(int argc,char **argv) try {
     bool probe=argc>2 && std::string_view(argv[2])=="probe";
     uint32_t largest=argc>3?std::stoul(argv[3]):512;
     const char *path=std::getenv("HY4_TEST_ROOT");
-    std::filesystem::path root=path?path:"build/candidates/f4s";
+    std::filesystem::path root=path?path:"build/candidates/hy4";
     auto m=format::Manifest::load(root);
     auto &d=m.descriptor;
     std::printf("MEASURED model theta %.9g %.9g scale %.9g clamp %.9g norm %.9g hyper %.9g %.9g pad %u\n",
         d.sparseTheta,d.windowTheta,d.expertScale,d.clamp,d.normEps,d.hyperEps,d.hyperMagnitude,d.pad);
     metal::MetalBackend gpu;
-    auto policy=metal::WeightPolicy::select(gpu.capabilities(),false);
+    auto policy=metal::WeightPolicy::select(gpu.capabilities());
     auto tile=w::tileCapacity(policy);
     std::vector<metal::ExpertProgram> programs;
     for (auto &[layer,l]:m.experts) programs.push_back({layer,l.hidden,l.definitions()});
@@ -33,7 +33,7 @@ int main(int argc,char **argv) try {
     model::SsdReaders readers(16);
     w::Products products(gpu,m,tile);
     w::Weights weights(gpu,m,products,tile,65536);
-    auto plan=prefetch::StorePlan::make(m,26ull<<30,gpu.capabilities().maxBufferLengthBytes,32);
+    auto plan=prefetch::StorePlan::make(m,26ull<<30,gpu.capabilities().maxBufferLengthBytes);
     prefetch::ExpertStore store(gpu,readers,m,plan);
     while (store.state().growUnitBytes && store.grow(metal::admittedWithin)) {}
     std::cout<<"MEASURED cache name "<<m.name<<" bytes "<<m.bytes<<" sizes "<<plan.sizes.size()

@@ -1,4 +1,4 @@
-# Derived from Splash (Apache-2.0): server/tool_schema.py at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+# Derived from Splash (Apache-2.0): server/tool_schema.py at upstream commit d40c250f. Modified for the Hy4 engine.
 """Tool and response-format schema normalization and llguidance grammars."""
 
 from __future__ import annotations

@@ -1,4 +1,4 @@
-# Derived from Splash (Apache-2.0): dev/tests/server/test_runtime.py at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+# Derived from Splash (Apache-2.0): dev/tests/server/test_runtime.py at upstream commit d40c250f. Modified for the Hy4 engine.
 import dataclasses
 import math
 import os
@@ -2583,12 +2583,30 @@ class RuntimeTests(unittest.TestCase):
         active = runtime.submit(request(1), on_complete=completed)
         os.read(read_fd, 65536)  # Drain just the first complete request.
         large = request(0, prompt_tokens=tuple(range(131072)), deadline=1.0)
-        with ThreadPoolExecutor(max_workers=1) as executor:
+        # Keep the writer inside its first successful partial write until
+        # the status probe has tested the lock. Otherwise a descheduled
+        # probe can see the generation failure instead of the busy writer.
+        probe_done = threading.Event()
+        write = process.stdin.write
+
+        def partial_write(data):
+            written = write(data)
+            if written and written < len(data):
+                self.assertTrue(probe_done.wait(3))
+            return written
+
+        with (
+            ThreadPoolExecutor(max_workers=1) as executor,
+            mock.patch.object(process.stdin, "write", partial_write),
+        ):
             writer = executor.submit(runtime.submit, large)
-            self.assertTrue(select.select([read_fd], [], [], 0.5)[0])
-            # The pipe now holds a real partial frame; no reader drains it.
-            with self.assertRaises(TimeoutError):
-                runtime.status(timeout=0.01)
+            try:
+                self.assertTrue(select.select([read_fd], [], [], 0.5)[0])
+                with self.assertRaises(TimeoutError):
+                    runtime.status(timeout=0.01)
+            finally:
+                probe_done.set()
+            # No reader drains the pipe. The real progress timer must fire.
             with self.assertRaisesRegex(
                 engine_runtime.EngineUnhealthy, "frame write timed out"
             ):

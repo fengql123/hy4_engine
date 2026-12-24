@@ -1,4 +1,4 @@
-# Derived from Splash (Apache-2.0): dev/tests/server/test_status_contract.py at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+# Derived from Splash (Apache-2.0): dev/tests/server/test_status_contract.py at upstream commit d40c250f. Modified for the Hy4 engine.
 """The engine's status document as the server reads it, and the routes
 that report it: the probes, /status and /metrics."""
 
@@ -347,7 +347,7 @@ class StatusRouteTests(HarnessTestCase):
         self.assertEqual(snapshot["instance"], before)
         self.assertNotEqual(before["id"], second.server.status()["instance"]["id"])
         self.assertEqual(before["pid"], os.getpid())
-        self.assertEqual(before["model"], "f4s")
+        self.assertEqual(before["model"], "hy4")
         self.assertEqual((before["host"], before["port"]), first.server.server_address)
         self.assertGreater(before["started_at"], 0)
         self.assertLessEqual(before["started_at"], time.time())

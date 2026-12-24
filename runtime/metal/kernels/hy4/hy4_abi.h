@@ -1,16 +1,8 @@
 #pragma once
 
-// Hy4-flash's own kernels (kernels/hy4/hy4_core.metal), which build into build/hy4.metallib, a library the
-// engine opens only for the Hy4 family (MetalBackend: pipelines named hy4_*). The parameter structs here are
-// shared by the host code (model/Hy4FlashTarget.cpp) and the kernels.
-//
-// Weight layouts (one tensor of [outputs][inputs], row-major as its checkpoint stores it):
-//   Q8O   the package's uniform 8-bit codec: codes u8 [outputs][inputs], then one fp32 scale per output row
-//         (the stored f16 widened): W[o][i] = scale[o] * (2 code - 255), exact.
-//   FP8B  e4m3 [outputs][inputs], then fp32 block scales [ceil(outputs/128)][ceil(inputs/128)] (the stored
-//         bf16 widened): W[o][i] = e4m3 * scale[o / 128][i / 128], exact.
-//   BF16  bf16 [outputs][inputs] as stored; products in fp32.
-// Every projection's inputs are a multiple of 128.
+// Shared parameters for the Hy4 Metal kernels and runtime/hy4/Target.cpp.
+// The plain linear products use BF16 weights and float accumulators.
+// The packed products have separate parameters in kernels/w.
 #ifdef __METAL_VERSION__
 #include <metal_stdlib>
 #else
@@ -38,10 +30,6 @@
 #define HY4_TOKEN_HISTORY_HEADS 16u
 #define HY4_TOKEN_HISTORY_DIM 96u
 
-#define HY4_WEIGHT_Q8O 0u
-#define HY4_WEIGHT_FP8B 1u
-#define HY4_WEIGHT_BF16 2u
-
 // y[t][y_column + o] = sum_i W[o][i] x[t][i] for t < rows, o < outputs; rows x_stride and y_stride apart.
 // With accumulate, the product is added to y's value. With bias (a bf16 [outputs] after the weights' buffer,
 // bound separately), the bias is added.
@@ -52,7 +40,7 @@ struct Hy4LinearParams {
   uint32_t x_stride;
   uint32_t y_stride;
   uint32_t y_column;
-  uint32_t scale_offset;  // bytes from the weights' start to their scales (Q8O, FP8B)
+  uint32_t scale_offset;  // reserved for the projection ABI
   uint32_t has_bias;
 };
 
@@ -165,7 +153,7 @@ struct Hy4RowInfo {
   uint32_t history;
   uint32_t block_slot;
   uint32_t ancestors;
-  uint32_t lane;          // the row's sequence (lane) of the step: lane-batched kernels pick its tables by it (HY4_LANE_BATCH)
+  uint32_t lane;          // the row's sequence (lane) of the step: lane-batched kernels pick its tables by it
   uint32_t pad1, pad2;
 };
 
@@ -175,14 +163,7 @@ struct Hy4RowInfo {
 // The commit of each lane's accepted path's KV after a verify step (hy4_kv_path_commit): every layer's
 // placement (SplashKvLayer offset; all with extent_pages), the layers, and each lane's committed tokens.
 #define HY4_MAX_KV_LAYERS 48
-struct Hy4KvPathCommitParams {
-  uint32_t extent_pages;
-  uint32_t layers;
-  uint32_t committed_tokens[8];
-  uint32_t layer_offsets[HY4_MAX_KV_LAYERS];
-};
-
-// Lane-batched (hy4_kv_int8_lanes, HY4_LANE_BATCH): one dispatch for every lane of a decode step; `rows` packed rows,
+// Lane-batched (hy4_kv_int8_lanes): one dispatch for every lane of a decode step; `rows` packed rows,
 // each through the page table of its Hy4RowInfo lane (8 bound, Splash's lane bindings); `lane` unused.
 struct Hy4KvWriteParams {
   uint32_t lane;
@@ -196,7 +177,7 @@ struct Hy4KvWriteParams {
 };
 
 // The absorbed queries: q_lat[t][h][j] = sum_{d<192} W_UK[h][d][j] q[t][h * 256 + d] (W_UK = kv_b rows
-// h * 448 + d, Q8O), fp32 [rows][heads][512].
+// h * 448 + d, BF16), fp32 [rows][heads][512].
 struct Hy4AbsorbParams {
   uint32_t rows;
   uint32_t heads;
@@ -221,7 +202,7 @@ struct Hy4AttendParams {
   uint32_t top;           // 0: no selection
   uint32_t splits;        // hy4_mla_attend_tc: key splits a row (0 or 1: none)
   uint32_t draft_begin;   // first retained committed key, zero for every target pass
-  uint32_t rows;          // lane-batched kernels (*_lanes, HY4_LANE_BATCH): the step's packed rows, each row's lane from
+  uint32_t rows;          // lane-batched kernels (*_lanes): the step's packed rows, each row's lane from
                           // its Hy4RowInfo and its page table of the 8 bound; `lane` unused (0 otherwise)
   uint32_t pad2;
 };
@@ -234,8 +215,30 @@ struct Hy4MergeParams {
   uint32_t pad0;
 };
 
+// Window attention of a prompt tile from expanded keys and values (window.metal): a pass of rows row0 .. of the tile (a
+// multiple of 64 from a multiple of 64), whose row 0 is at position `first`; ring slot of a position: (position - base) & 1023.
+struct Hy4WindowParams {
+  uint32_t row0;
+  uint32_t heads;
+  uint32_t q_stride;      // the roped queries' row stride (head h at h * 256: 192 plain, 64 rotary)
+  uint32_t first;
+  uint32_t base;
+  uint32_t window;        // keys a row sees including itself (<= 512)
+  float scale;
+  uint32_t pad0;
+};
+// The cached latents of tokens first .. of a sequence for the kv_b product, their rotary keys into the ring (win_gather).
+struct Hy4WindowGather {
+  uint32_t first;
+  uint32_t begin, limit;  // the tokens read from the pages: [begin, limit); the others are 0 (before the prompt, or never attended)
+  uint32_t base;
+  uint32_t extent_pages;
+  uint32_t layer_offset;
+  uint32_t pad0, pad1;
+};
+
 // The heads' outputs: o[t][h * 256 + v] = (sum_j W_UV[h][v][j] o_lat[t][h][j]) * sigmoid(gate[t][h * 256 + v])
-// (W_UV = kv_b rows h * 448 + 192 + v, Q8O), bf16.
+// (W_UV = kv_b rows h * 448 + 192 + v, BF16), bf16.
 struct Hy4ExpandParams {
   uint32_t rows;
   uint32_t heads;
@@ -262,71 +265,19 @@ struct Hy4RouteBiasParams {
   float penalty;
 };
 
-// act[t][c] = silu(g) * u with g = x[t][c], u = x[t][width + c] (clamped to max `clamp` and +-clamp when
-// clamp > 0), bf16.
+// act[t][c] = silu(g) * u with g = x[t x_stride + c] and u = x[up + t x_stride + c].
 struct Hy4SwigluParams {
   uint32_t rows;
   uint32_t width;
   uint32_t x_stride;
-  float clamp;
+  uint32_t up;
 };
 
 // y[t][c] = a[t][c] + b[t][c], bf16 (fp32 math); width multiple of 4.
-// The expert store's slot copies (model/ExpertStore.cpp, StreamedBlocks::slotCopy): per job three ulongs in
-// `sources`, its staged bytes' offset in the staging, its slot's address and its bytes (whole 16-byte words).
-struct Hy4SlotCopyParams {
-  uint32_t jobs_bound;
-  uint32_t pad0, pad1, pad2;
-};
-
 struct Hy4AddParams {
   uint32_t rows;
   uint32_t width;
   uint32_t pad0, pad1;
-};
-
-// TokenHistory update of the 4 streams of each row (bf16 [rows][4][3072]) from its keys k_i (normed, bf16
-// [rows][4][3072]), its queries q_i (normed streams, same) and its value v (bf16 [rows][3072], normed and
-// gamma-scaled): g = k_i . q_i / sqrt(3072); gate = sigmoid(sign(g) sqrt(max(|g|, 1e-6)));
-// h_i += gate v + per_hc_scale_i v; rows whose mask is 0 are left as they are.
-struct Hy4TokenHistoryParams {
-  uint32_t rows;
-  uint32_t pad0, pad1, pad2;
-};
-
-// Copies rows: y[t][c] = x[t][c] (bf16) for every one of `copies` destinations (the embedding into the 4
-// streams).
-struct Hy4BroadcastParams {
-  uint32_t rows;
-  uint32_t width;
-  uint32_t copies;
-  uint32_t pad0;
-};
-
-// The embedding: y[t][c] = scale[token] * (2 code[token][c] - 255) into each of `copies` rows of width
-// values (a row's streams).
-struct Hy4EmbedParams {
-  uint32_t rows;
-  uint32_t width;
-  uint32_t vocabulary;
-  uint32_t scale_offset;
-  uint32_t copies;
-  uint32_t pad0, pad1, pad2;
-};
-
-// Grouped rows: y[r][c] = x[source[r]][c], width values a row.
-struct Hy4GatherParams {
-  uint32_t rows;
-  uint32_t width;
-  uint32_t pad0, pad1;
-};
-
-// A prompt command's expert batch's combine (hy4_combine_batch): rows, routes a row, width, the batch.
-struct Hy4CombineBatchParams {
-  uint32_t rows;
-  uint32_t top_k;
-  uint32_t width;
-  uint32_t batch;
 };
 
 // ------------------------------------------------------------------------------------------- compressed indexer
@@ -384,7 +335,7 @@ struct Hy4IndexScoreParams {
   uint32_t pad0, pad1;
 };
 
-// Lane-batched indexer (HY4_LANE_BATCH, hy4_index_pool_lanes / hy4_index_pending_lanes): `items` (lane, ...) uint4
+// Lane-batched indexer (hy4_index_pool_lanes / hy4_index_pending_lanes): `items` (lane, ...) uint4
 // entries a dispatch, the layer's index offset, eps, and the bf16 values between a lane's pending-key copies.
 struct Hy4LaneIndexParams {
   uint32_t items;
@@ -400,14 +351,3 @@ struct Hy4IndexSelectParams {
   uint32_t score_stride;
   uint32_t top;
 };
-
-// A decode lane's commit after its verify (hy4_index_commit): its accepted path's rows (paths[lane], a bit per
-// row of its block) in order of depth, at its history plus their depth, into its pending keys and, a row that
-// ends a group, the group's key into the index; keys of DSA layer l of row r at (l * key_rows + r).
-struct Hy4IndexCommitParams {
-  uint32_t lane;
-  uint32_t key_rows;
-  uint32_t index_layer_bytes;
-  float eps;
-};
-

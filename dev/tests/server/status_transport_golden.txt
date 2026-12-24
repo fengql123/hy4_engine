@@ -1,4 +1,4 @@
-# Derived from Splash (Apache-2.0): dev/tests/server/status_transport_golden.json at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+# Derived from Splash (Apache-2.0): dev/tests/server/status_transport_golden.json at upstream commit d40c250f. Modified for the Hy4 engine.
 {
   "capabilities": {"max_context_tokens": 131072},
   "transport": {

@@ -60,7 +60,7 @@ inline float firstScore(device const float *query, thread const Pages &pages,
 // Causal blocks with at most sixteen visible keys. Distribute the
 // existing latent splits across all eight SIMD groups. Sum their
 // fragments in the same order, with the rotary fragment last.
-template<bool Small, bool Tiny=false, bool Q8=false>
+template<bool Small, bool Tiny=false>
 kernel void p1_score(device const float *q [[buffer(0)]],device const Hy4RowInfo *rows [[buffer(1)]],
                      device const SplashKvPage *table [[buffer(2)]],device const float *sink [[buffer(3)]],
                      device float *out [[buffer(4)]],device const SplashLaneRows *lanes [[buffer(5)]],
@@ -70,7 +70,7 @@ kernel void p1_score(device const float *q [[buffer(0)]],device const Hy4RowInfo
     const auto mine=lanes[p.lane];
     if (g.x>=mine.rows) return;
     const uint row=mine.first+g.x,h=8*g.y,n=rows[row].position+1;
-    const Hy4Slot<Q8> pages(SplashKvLayer{p.extent_pages,p.layer_offset});
+    const Hy4Slot pages(SplashKvLayer{p.extent_pages,p.layer_offset});
     constexpr uint stride=Tiny ? 12 : Small ? 20 : 132;
     threadgroup float s[8*stride];
     // The two entries owned by a SIMD lane are adjacent in a matrix row.
@@ -159,7 +159,7 @@ kernel void p1_score(device const float *q [[buffer(0)]],device const Hy4RowInfo
 }
 
 
-template <bool Q8>
+[[host_name("p1_short_q8")]]
 kernel void p1_short_t(device const float *q [[buffer(0)]],device const Hy4RowInfo *rows [[buffer(1)]],
                      device const SplashKvPage *table [[buffer(2)]],device const float *sink [[buffer(3)]],
                      device float *out [[buffer(4)]],device const SplashLaneRows *lanes [[buffer(5)]],
@@ -169,7 +169,7 @@ kernel void p1_short_t(device const float *q [[buffer(0)]],device const Hy4RowIn
     const auto mine=lanes[p.lane];
     if (g.x>=mine.rows) return;
     const uint row=mine.first+g.x,h=8*g.y,n=rows[row].position+1;
-    const Hy4Slot<Q8> pages(SplashKvLayer{p.extent_pages,p.layer_offset});
+    const Hy4Slot pages(SplashKvLayer{p.extent_pages,p.layer_offset});
     constexpr uint stride=260;
     threadgroup float s[8*stride];
     // The two entries owned by a SIMD lane are adjacent in a matrix row.
@@ -247,34 +247,9 @@ kernel void p1_short_t(device const float *q [[buffer(0)]],device const Hy4RowIn
     }
 }
 
-// Used only by the numerical probe to check the dequantized pages.
-template <bool Q8>
-kernel void p1_read_kv_t(device const Hy4RowInfo *rows [[buffer(0)]],
-                       device const SplashKvPage *table [[buffer(1)]],
-                       device float2 *out [[buffer(2)]],
-                       constant Hy4KvWriteParams &p [[buffer(3)]],
-                       uint2 id [[thread_position_in_grid]]) {
-    const Hy4Slot<Q8> pages(SplashKvLayer{p.extent_pages,p.layer_offset});
-    out[id.y*(HY4_LATENT/2)+id.x]=keypair(pages,table,rows[id.y].slot,id.x*2,~0u);
-}
-
-template [[host_name("p1_short16")]] kernel void p1_score<true>(
+template [[host_name("p1_short16_q8")]] kernel void p1_score<true,false>(
     device const float *,device const Hy4RowInfo *,device const SplashKvPage *,device const float *,
     device float *,device const SplashLaneRows *,constant Hy4AttendParams &,uint2,uint,uint);
-template [[host_name("p1_short8")]] kernel void p1_score<true,true>(
+template [[host_name("p1_short8_q8")]] kernel void p1_score<true,true>(
     device const float *,device const Hy4RowInfo *,device const SplashKvPage *,device const float *,
     device float *,device const SplashLaneRows *,constant Hy4AttendParams &,uint2,uint,uint);
-template [[host_name("p1_short")]] kernel void p1_short_t<false>(
-    device const float *,device const Hy4RowInfo *,device const SplashKvPage *,device const float *,
-    device float *,device const SplashLaneRows *,constant Hy4AttendParams &,uint2,uint,uint);
-template [[host_name("p1_short16_q8")]] kernel void p1_score<true,false,true>(
-    device const float *,device const Hy4RowInfo *,device const SplashKvPage *,device const float *,
-    device float *,device const SplashLaneRows *,constant Hy4AttendParams &,uint2,uint,uint);
-template [[host_name("p1_short8_q8")]] kernel void p1_score<true,true,true>(
-    device const float *,device const Hy4RowInfo *,device const SplashKvPage *,device const float *,
-    device float *,device const SplashLaneRows *,constant Hy4AttendParams &,uint2,uint,uint);
-template [[host_name("p1_short_q8")]] kernel void p1_short_t<true>(
-    device const float *,device const Hy4RowInfo *,device const SplashKvPage *,device const float *,
-    device float *,device const SplashLaneRows *,constant Hy4AttendParams &,uint2,uint,uint);
-template [[host_name("p1_read_kv")]] kernel void p1_read_kv_t<false>(device const Hy4RowInfo *,device const SplashKvPage *,device float2 *,constant Hy4KvWriteParams &,uint2);
-template [[host_name("p1_read_kv_q8")]] kernel void p1_read_kv_t<true>(device const Hy4RowInfo *,device const SplashKvPage *,device float2 *,constant Hy4KvWriteParams &,uint2);

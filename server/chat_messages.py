@@ -1,4 +1,4 @@
-# Derived from Splash (Apache-2.0): server/chat_messages.py at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+# Derived from Splash (Apache-2.0): server/chat_messages.py at upstream commit d40c250f. Modified for the Hy4 engine.
 """Chat message normalization, which every API's request reaches."""
 
 from __future__ import annotations

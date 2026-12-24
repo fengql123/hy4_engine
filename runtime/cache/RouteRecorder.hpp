@@ -11,30 +11,6 @@ namespace hy4 {
 // Mark the first step of each prompt once (repeat that flag on every layer).
 struct RouteRecorder {
     std::FILE *file;
-    // The conventional unique-per-layer stream stays readable by the
-    // cache simulator. The optional companion preserves row identity.
-    std::FILE *byRow=nullptr;
-    struct Row { std::uint64_t request,position; unsigned index; };
-    std::array<Row,32> labels{};
-    void label(unsigned row,std::uint64_t request,std::uint64_t position,unsigned index) {
-        labels.at(row)={request,position,index};
-    }
-    bool recordRows(std::uint64_t step,unsigned layer,unsigned rows,
-                    std::span<const std::uint32_t> selected) const {
-        if (!rows || selected.size()%rows) return false;
-        const size_t width=selected.size()/rows;
-        for (unsigned row=0;row<rows;++row) {
-            const auto &label=labels.at(row);
-            if (std::fprintf(byRow,"%llu %llu %llu %u %u %zu",
-                 static_cast<unsigned long long>(step),
-                 static_cast<unsigned long long>(label.request),
-                 static_cast<unsigned long long>(label.position),label.index,layer,width)<0) return false;
-            for (auto e:selected.subspan(row*width,width))
-                if (std::fprintf(byRow," %u",e)<0) return false;
-            if (std::fputc('\n',byRow)==EOF) return false;
-        }
-        return true;
-    }
     bool header(unsigned first = 1, unsigned last = 41, unsigned width = 512) const {
         return std::fprintf(file, "F2ROUTES 1 %u %u %u\n", first, last, width) > 0;
     }

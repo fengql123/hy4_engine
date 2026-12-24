@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): runtime/engine/MemoryLedger.cpp at upstream commit d40c250f. Unchanged.
+// Derived from Splash (Apache-2.0): runtime/engine/MemoryLedger.cpp at upstream commit d40c250f. Modified for the Hy4 engine.
 #include "engine/MemoryLedger.hpp"
 
 #include "Checked.hpp"
@@ -134,7 +134,8 @@ TakeRights takeRights(const ClaimSpec &spec, const Need &need, MemoryPressure pr
           // less than a chunk waited for a lane to end (8,192 N=4: 15.5 s, the
           // 55 MB of TokenHistory read-ahead past the sub-chunk slack). The
           // governor's control pass regrows the store when room returns.
-          .storeAboveFloor = !belowALane && (((inService || spec.cls == ClaimClass::Start) && waits) || hostCritical),
+          .storeAboveFloor = !belowALane && ((inService && (waits || (spec.packedTrim && !need.hostRefused))) ||
+                                            (spec.cls == ClaimClass::Start && waits) || hostCritical),
           .storePastPending = startPastPending() && !belowALane && spec.cls == ClaimClass::Start && waits,
           .passCommand = inService && waits && spec.supersedes,
           .convertLane = inService && waits && spec.kvGrowth ? spec.requestId : 0,
@@ -887,7 +888,7 @@ FreeResult MemoryLedger::free(ClaimId claimId, const Need &need, uint64_t freeBy
                                    : run.has_value();
   if (logs)
     log(spec, need, run ? &*run : nullptr, result, exempted);
-  // Diagnostic, HY4_LEDGER with HY4_MEMORY_LOG; off by default: a wait's start is logged at once, with what
+  // Diagnostic, HY4_LEDGER with a decision logger; off by default: a wait's start is logged at once, with what
   // the claim lacks and what is landing or owed, since the quiet rule above logs a wait only when free() runs again
   // after it has lasted (a start's 2-6 s claim wait at 8,192 N=8 left no line).
   static const bool waitLog = std::getenv("HY4_LEDGER") != nullptr;

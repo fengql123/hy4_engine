@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): runtime/model/SparseRowStore.hpp at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+// Derived from Splash (Apache-2.0): runtime/model/SparseRowStore.hpp at upstream commit d40c250f. Modified for the Hy4 engine.
 #pragma once
 
 // A large table of fixed-size native rows that stays in its source file and

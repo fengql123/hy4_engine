@@ -1,6 +1,6 @@
 // Hy4-flash's compressed indexer on its DSA layers (hy4_abi.h, "compressed indexer"; HF
 // HYV4FlashCompressedIndexer): the groups' pooled keys into the KV pages' index plane, a row's scores of them, the
-// groups it attends, and a decode lane's commit of its accepted path.
+// groups it attends.
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_stdlib>
 #include "hy4_abi.h"
@@ -139,7 +139,7 @@ using namespace hy4_index;
   }
 }
 
-// Lane-batched pool (HY4_LANE_BATCH): one threadgroup of kDim threads a group any lane of a decode step completes,
+// Lane-batched pool: one threadgroup of kDim threads a group any lane of a decode step completes,
 // items[group] = (lane, group, the lane's committed tokens, its first row); that lane's pending keys and index table of
 // the 8 bound of each (Splash's lane bindings). The same pooling as hy4_index_pool.
 [[host_name("hy4_index_pool_lanes")]] kernel void index_pool_lanes(device const bfloat *keys [[buffer(0)]],
@@ -176,7 +176,7 @@ using namespace hy4_index;
        d, simd, lane);
 }
 
-// Lane-batched pending keys (HY4_LANE_BATCH): one threadgroup of kDim threads an item = (lane, j, through, committed):
+// Lane-batched pending keys: one threadgroup of kDim threads an item = (lane, j, through, committed):
 // the lane's pending keys through position `through` (its first row lanes[lane].first) into its j-th pending copy
 // (out + j * p.out_stride); as hy4_index_pending.
 [[host_name("hy4_index_pending_lanes")]] kernel void index_pending_lanes(device const bfloat *keys [[buffer(0)]],
@@ -195,54 +195,6 @@ using namespace hy4_index;
   device const bfloat *pending_in = SPLASH_LANE_BINDING(item.x, in0, in1, in2, in3, in4, in5, in6, in7);
   device bfloat *pending_out =
       SPLASH_LANE_BINDING(item.x, out0, out1, out2, out3, out4, out5, out6, out7) + ulong(item.y) * p.out_stride;
-  const uint end = item.z, first_position = item.w, key_row = lanes[item.x].first;
-  for (uint position = end / kGroup * kGroup; position < end; ++position) {
-    const uint j = position % kGroup;
-    pending_out[j * kDim + d] = position >= first_position
-                                    ? keys[ulong(key_row + position - first_position) * kDim + d]
-                                    : pending_in[j * kDim + d];
-  }
-}
-
-// HY4_LANE_TABLE=1: hy4_index_pool_lanes with the lanes' pending keys and index tables reached through the
-// dispatch's address table (lane_table[lane] the pending keys, lane_table[HY4_MAX_LANES + lane] the index table).
-[[host_name("hy4_index_pool_lanes_lt")]] kernel void index_pool_lanes_lt(device const bfloat *keys [[buffer(0)]],
-    device const float *weights [[buffer(1)]], device const float *inverse_frequencies [[buffer(2)]],
-    device const uint4 *items [[buffer(3)]], constant Hy4LaneIndexParams &p [[buffer(4)]],
-    constant ulong *lane_table [[buffer(5)]],
-    uint group [[threadgroup_position_in_grid]], uint d [[thread_index_in_threadgroup]],
-    uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup float tokens[kGroup][kDim];
-  threadgroup float scratch[4];
-  threadgroup float rotated[kDim];
-  if (group >= p.items) return;
-  const uint4 item = items[group];
-  if (item.x >= HY4_MAX_LANES) return;
-  device const bfloat *pending = reinterpret_cast<device const bfloat *>(lane_table[item.x]);
-  device const SplashKvPage *table = reinterpret_cast<device const SplashKvPage *>(lane_table[HY4_MAX_LANES + item.x]);
-  const uint g = item.y, first_position = item.z, key_row = item.w;
-  for (uint j = 0; j < kGroup; ++j) {
-    const uint position = g * kGroup + j;
-    tokens[j][d] = float(position >= first_position ? keys[ulong(key_row + position - first_position) * kDim + d]
-                                                    : pending[j * kDim + d]);
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  pool(tokens, weights, g * kGroup, p.eps, inverse_frequencies, group_key(table, p.index_offset, g), scratch, rotated,
-       d, simd, lane);
-}
-
-// HY4_LANE_TABLE=1: hy4_index_pending_lanes with lane_table[lane] the lane's pending keys in and
-// lane_table[HY4_MAX_LANES + lane] its pending copies out.
-[[host_name("hy4_index_pending_lanes_lt")]] kernel void index_pending_lanes_lt(device const bfloat *keys [[buffer(0)]],
-    device const SplashLaneRows *lanes [[buffer(1)]], device const uint4 *items [[buffer(2)]],
-    constant Hy4LaneIndexParams &p [[buffer(3)]], constant ulong *lane_table [[buffer(4)]],
-    uint group [[threadgroup_position_in_grid]], uint d [[thread_index_in_threadgroup]]) {
-  if (group >= p.items) return;
-  const uint4 item = items[group];
-  if (item.x >= HY4_MAX_LANES) return;
-  device const bfloat *pending_in = reinterpret_cast<device const bfloat *>(lane_table[item.x]);
-  device bfloat *pending_out =
-      reinterpret_cast<device bfloat *>(lane_table[HY4_MAX_LANES + item.x]) + ulong(item.y) * p.out_stride;
   const uint end = item.z, first_position = item.w, key_row = lanes[item.x].first;
   for (uint position = end / kGroup * kGroup; position < end; ++position) {
     const uint j = position % kGroup;
@@ -346,7 +298,8 @@ kernel void index_score_prefill(device const bfloat *query [[buffer(0)]],
   static_assert(HY4_INDEX_SCORE_ROWS * N == threads && D % 8 == 0);
   alignas(16) threadgroup bfloat keys[N * D];
   threadgroup float dots[M * N];
-  const uint first = lanes[p.lane].first + p.row0, g0 = tile.x * N;
+  const uint batch = tile.y * HY4_INDEX_SCORE_ROWS;
+  const uint first = lanes[p.lane].first + p.row0 + batch, g0 = tile.x * N;
   const Hy4RowInfo last = rows[first + HY4_INDEX_SCORE_ROWS - 1];
 
   // Prompt positions grow by one. The last row covers every earlier row's keys.
@@ -379,7 +332,7 @@ kernel void index_score_prefill(device const bfloat *query [[buffer(0)]],
     const float w = float(head_weights[(first + r) * kHeads + h]) * p.scale;
     score += w * max(dots[(r * kHeads + h) * N + tid % N], 0.0f);
   }
-  scores[ulong(r) * p.score_stride + g] = order_key(score);
+  scores[ulong(batch + r) * p.score_stride + g] = order_key(score);
 }
 
 // Each complete query brings 16 contiguous 128-element heads. All of them reuse
@@ -467,7 +420,7 @@ inline void score_decode(device const bfloat *q, device const bfloat *weights,
   score_decode<R, B>(query, weights, rows, lanes, table, scores, p, block, tid, keys, dots, \
                      lanes[p.lane].first + p.row0); \
 } \
-/* Lane-batched (HY4_LANE_BATCH): every R-row batch of the step's lanes in one dispatch, grid (blocks, batches); batch \
+/* Lane-batched: every R-row batch of the step's lanes in one dispatch, grid (blocks, batches); batch \
    group.y = items[group.y] (lane, row0, rows, groups); its lane's index table of the 8 bound; its scores at its rows \
    of the step (score rows = packed rows). */ \
 [[host_name("p1_index_step_" #R "_lanes")]] kernel void index_step_lanes_##R( \
@@ -486,23 +439,6 @@ inline void score_decode(device const bfloat *q, device const bfloat *weights,
   if (item.x >= HY4_MAX_LANES) return; \
   device const SplashKvPage *table = \
       SPLASH_LANE_BINDING(item.x, table0, table1, table2, table3, table4, table5, table6, table7); \
-  const uint first = lanes[item.x].first + item.y; \
-  score_decode<R, B>(query, weights, rows, lanes, table, scores + ulong(first) * p.score_stride, p, group.x, tid, keys, \
-                     dots, first); \
-} \
-/* HY4_LANE_TABLE=1: the same with the lanes' index tables in the dispatch's address table at 8. */ \
-[[host_name("p1_index_step_" #R "_lanes_lt")]] kernel void index_step_lanes_lt_##R( \
-    device const bfloat *query [[buffer(0)]], device const bfloat *weights [[buffer(1)]], \
-    device const Hy4RowInfo *rows [[buffer(2)]], device const SplashLaneRows *lanes [[buffer(3)]], \
-    device const SplashKvPage *table0 [[buffer(4)]], device uint *scores [[buffer(5)]], \
-    constant Hy4IndexScoreParams &p [[buffer(6)]], device const uint4 *items [[buffer(7)]], \
-    constant ulong *lane_table [[buffer(8)]], uint2 group [[threadgroup_position_in_grid]], \
-    uint tid [[thread_index_in_threadgroup]]) { \
-  alignas(16) threadgroup bfloat keys[B * kDim]; \
-  threadgroup float dots[(R % 2 ? 16 : 32) * B]; \
-  const uint4 item = items[group.y]; \
-  if (item.x >= HY4_MAX_LANES) return; \
-  device const SplashKvPage *table = reinterpret_cast<device const SplashKvPage *>(lane_table[item.x]); \
   const uint first = lanes[item.x].first + item.y; \
   score_decode<R, B>(query, weights, rows, lanes, table, scores + ulong(first) * p.score_stride, p, group.x, tid, keys, \
                      dots, first); \
@@ -536,6 +472,8 @@ struct Hy4SelectScratch {
   uint threshold[3];
 };
 
+// Every SIMD group reads the 32 totals and takes its own exclusive prefix.
+static_assert(kSelectSimdgroups == 32);
 inline void select_threshold(threadgroup Hy4SelectScratch &x, uint bins, uint wanted, uint tid, uint lane, uint sg) {
   constexpr uint kRun = (1u << kSelectBits) / kSelectThreads;
   uint run[kRun];
@@ -549,7 +487,7 @@ inline void select_threshold(threadgroup Hy4SelectScratch &x, uint bins, uint wa
   if (lane == 31) x.simd_counts[sg] = inclusive;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   uint above = inclusive - local;
-  for (uint g = 0; g < sg; ++g) above += x.simd_counts[g];
+  above += simd_broadcast(simd_prefix_exclusive_sum(x.simd_counts[lane]), sg);
   if (above < wanted && above + local >= wanted)
     for (uint j = 0; j < kRun; ++j) {
       if (above + run[j] >= wanted) {
@@ -563,7 +501,7 @@ inline void select_threshold(threadgroup Hy4SelectScratch &x, uint bins, uint wa
   threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
-// Lanes (hy4_index_select_lanes, HY4_LANE_BATCH): grid (HY4_INDEX_SCORE_ROWS, batches), every batch of the step's
+// Lanes (hy4_index_select_lanes): grid (HY4_INDEX_SCORE_ROWS, batches), every batch of the step's
 // lanes in one dispatch (items: lane, row0, rows, groups); a row's scores at its row of the step.
 template <bool Lanes>
 kernel void index_select_t(device const uint *scores [[buffer(0)]],
@@ -587,10 +525,10 @@ kernel void index_select_t(device const uint *scores [[buffer(0)]],
     score_row = row;
   } else {
     const SplashLaneRows mine = lanes[p.lane];
-    const uint k = p.row0 + r;
+    score_row = group.y * HY4_INDEX_SCORE_ROWS + r;
+    const uint k = p.row0 + score_row;
     if (r >= HY4_INDEX_SCORE_ROWS || k >= mine.rows) return;
     row = mine.first + k;
-    score_row = r;
   }
   const uint complete = rows[row].position / kGroup;
   if (complete <= p.top) return;
@@ -652,7 +590,7 @@ kernel void index_select_t(device const uint *scores [[buffer(0)]],
     equal = simd_sum(equal);
     if (lane == 0) x.simd_counts[sg] = equal;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint g = 0; g < sg; ++g) before += x.simd_counts[g];
+    before += simd_broadcast(simd_prefix_exclusive_sum(x.simd_counts[lane]), sg);
   }
   uint taken = 0;
   for (uint w = w0, seen = before; w < w1; ++w) {
@@ -666,8 +604,7 @@ kernel void index_select_t(device const uint *scores [[buffer(0)]],
   }
   if (lane == 0) x.taken_counts[sg] = taken;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  uint place = 0;
-  for (uint g = 0; g < sg; ++g) place += x.taken_counts[g];
+  uint place = simd_broadcast(simd_prefix_exclusive_sum(x.taken_counts[lane]), sg);
   for (uint w = w0, seen = before; w < w1; ++w) {
     const uint b = w * 32 + lane;
     const uint v = b < complete ? s[b] & prefix_mask : 0u;
@@ -688,43 +625,3 @@ kernel void index_select_t(device const uint *scores [[buffer(0)]],
 HY4_INDEX_SELECT("hy4_index_select", false)
 HY4_INDEX_SELECT("hy4_index_select_lanes", true)
 #undef HY4_INDEX_SELECT
-
-// A threadgroup of kDim threads a DSA layer (its place among them) of a decode lane (Hy4IndexCommitParams): its
-// pending keys before the step, then its accepted path's rows' keys at their slots, each row that ends a group
-// pooling it into the index; the pending keys after into its state.
-[[host_name("hy4_index_commit")]] kernel void index_commit(device const bfloat *keys [[buffer(0)]],
-                                                           device const Hy4RowInfo *rows [[buffer(1)]],
-                                                           device const SplashLaneRows *lanes [[buffer(2)]],
-                                                           device const uint *paths [[buffer(3)]],
-                                                           device const bfloat *pending_in [[buffer(4)]],
-                                                           device bfloat *pending_out [[buffer(5)]],
-                                                           device const float *weights [[buffer(6)]],
-                                                           device const float *inverse_frequencies [[buffer(7)]],
-                                                           device const SplashKvPage *table [[buffer(8)]],
-                                                           constant Hy4IndexCommitParams &p [[buffer(9)]],
-                                                           uint layer [[threadgroup_position_in_grid]],
-                                                           uint d [[thread_index_in_threadgroup]],
-                                                           uint simd [[simdgroup_index_in_threadgroup]],
-                                                           uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup float tokens[kGroup][kDim];
-  threadgroup float scratch[4];
-  threadgroup float rotated[kDim];
-  const SplashLaneRows mine = lanes[p.lane];
-  const uint committed = rows[mine.first].history;
-  device const bfloat *in = pending_in + ulong(layer) * kGroup * kDim;
-  device bfloat *out = pending_out + ulong(layer) * kGroup * kDim;
-  device const float *w = weights + ulong(layer) * HY4_INDEX_POOL_FLOATS;
-  for (uint j = 0; j < kGroup; ++j) tokens[j][d] = float(in[j * kDim + d]);
-  uint depth = 0;
-  for (uint bits = paths[p.lane]; bits; bits &= bits - 1, ++depth) {
-    const uint row = mine.first + ctz(bits), position = committed + depth;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    tokens[position % kGroup][d] = float(keys[(ulong(layer) * p.key_rows + row) * kDim + d]);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (position % kGroup == kGroup - 1)
-      pool(tokens, w, position - (kGroup - 1), p.eps, inverse_frequencies,
-           group_key(table, layer * p.index_layer_bytes, position / kGroup), scratch, rotated, d, simd, lane);
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint j = 0; j < kGroup; ++j) out[j * kDim + d] = bfloat(tokens[j][d]);
-}

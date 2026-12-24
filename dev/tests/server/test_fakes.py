@@ -1,4 +1,4 @@
-# Derived from Splash (Apache-2.0): dev/tests/server/test_fakes.py at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+# Derived from Splash (Apache-2.0): dev/tests/server/test_fakes.py at upstream commit d40c250f. Modified for the Hy4 engine.
 """The shared fakes against the classes they stand in for. A fake that lacks a
 method, or takes other parameters for one, fails the code that calls it in a
 way production never would, and code that catches every error can hide it."""

@@ -1,4 +1,4 @@
-# Derived from Splash (Apache-2.0): dev/tests/server/test_request_contract.py at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+# Derived from Splash (Apache-2.0): dev/tests/server/test_request_contract.py at upstream commit d40c250f. Modified for the Hy4 engine.
 import array
 import base64
 import dataclasses
@@ -97,7 +97,7 @@ class RequestContractTests(HarnessTestCase):
             (
                 "/v1/messages",
                 {
-                    "model": "f4s",
+                    "model": "hy4",
                     "max_tokens": 16,
                     "messages": [
                         *messages,
@@ -147,7 +147,7 @@ class RequestContractTests(HarnessTestCase):
         for effort in ("low", "medium", "high", "xhigh", "max"):
             converted = anthropic_dialect.to_chat_prompt(
                 {
-                    "model": "f4s",
+                    "model": "hy4",
                     "messages": [{"role": "user", "content": "Hi"}],
                     "max_tokens": 4096,
                     "thinking": {"type": "enabled", "budget_tokens": 1024},
@@ -200,7 +200,7 @@ class RequestContractTests(HarnessTestCase):
             "{% endif %}{% endfor %}"
             "{% if add_generation_prompt %}{{ '<｜hy_start:opensource｜>assistant\\n' }}{% endif %}"
         )
-        app = make_frontend(tokenizer, None, "f4s", 128, 1, 2)
+        app = make_frontend(tokenizer, None, "hy4", 128, 1, 2)
         with self.assertRaises(APIError) as caught:
             app.prepare(
                 chat_body(messages=[{"role": "user", "content": "refused"}]),
@@ -486,7 +486,7 @@ class RequestContractTests(HarnessTestCase):
             "/v1/responses",
             "/v1/messages",
         ):
-            body = {"model": "f4s", "stream": True, "max_tokens": 16}
+            body = {"model": "hy4", "stream": True, "max_tokens": 16}
             if path == "/v1/responses":
                 body["input"] = "hello"
             elif path == "/v1/completions":
@@ -519,7 +519,7 @@ class RequestContractTests(HarnessTestCase):
             with self.assertRaises(api.APIError):
                 harness.app.prepare(
                     {
-                        "model": "f4s",
+                        "model": "hy4",
                         "messages": [{"role": "user", "content": "hello"}],
                     },
                     deadline=FOREVER,
@@ -637,7 +637,7 @@ class RequestContractTests(HarnessTestCase):
             "POST",
             "/v1/chat/completions",
             {
-                "model": "f4s",
+                "model": "hy4",
                 "messages": [{"role": "user", "content": "Hi"}],
                 "response_format": {
                     "type": "json_schema",
@@ -687,7 +687,7 @@ class RequestContractTests(HarnessTestCase):
             # An input item's field, three levels inside the body.
             item = {"type": "message", "role": "user", "content": "Hi"}
             item = with_field(item, arrays(depth - 3))
-            return f'{{"model":"f4s","input":[{item}]}}'
+            return f'{{"model":"hy4","input":[{item}]}}'
 
         chat, invalid = "/v1/chat/completions", (400, "invalid JSON request body")
         objects = '{"a":' * (limit - 1) + "{}" + "}" * (limit - 1)

@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): runtime/engine/Engine.cpp at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+// Derived from Splash (Apache-2.0): runtime/engine/Engine.cpp at upstream commit d40c250f. Modified for the Hy4 engine.
 #include "engine/Engine.hpp"
 #include "AwakeClock.hpp"
 #include "Supervision.hpp"
@@ -125,7 +125,7 @@ void Engine::submit(EngineRequest value) {
       throw std::invalid_argument("thinking end token is out of vocabulary");
   }
   if (!value.images.empty() && !config_.maxImagePatches) {
-    throw std::invalid_argument("F4s expects text input");
+    throw std::invalid_argument("Hy4 expects text input");
   }
   // The protocol bounds an image by the most patches the scratch encoder
   // takes; the server's pixel cap may allow fewer.
@@ -734,25 +734,6 @@ bool Engine::admitQueued(double now) {
       std::count_if(requests_.begin(), requests_.end(), [](const auto &entry) {
         return entry.second.lane.has_value();
       }) >= model_.commandLimits().lanes;
-  // HY4_FOREGROUND_LANES: lanes only a Foreground request starts in.
-  // Other requests start while fewer than the rest are theirs, so a
-  // Foreground one (a one-shot call: a title, a summary) finds a lane free
-  // instead of suspending a resident.
-  static const uint32_t foregroundLanes = [] {
-    const char *v = std::getenv("HY4_FOREGROUND_LANES");
-    return v ? static_cast<uint32_t>(std::strtoul(v, nullptr, 10)) : 0u;
-  }();
-  const auto lanesFullFor = [&](const Request &start) {
-    if (lanesFull)
-      return true;
-    const uint32_t lanes = model_.commandLimits().lanes;
-    if (!foregroundLanes || foregroundLanes >= lanes || start.request.priority == RequestPriority::Foreground)
-      return false;
-    const auto others = std::count_if(requests_.begin(), requests_.end(), [](const auto &entry) {
-      return entry.second.lane.has_value() && entry.second.request.priority != RequestPriority::Foreground;
-    });
-    return static_cast<uint32_t>(others) >= lanes - foregroundLanes;
-  };
   bool laneSought = false;
   const auto waitForLane = [&](uint64_t id, Request &active) {
     scheduler_.waitForResources(id);
@@ -784,7 +765,7 @@ bool Engine::admitQueued(double now) {
     }
     const uint32_t cached = cachedTokens(active, true);
     if (pendingSharedPrefill(active, cached)) {
-      if (lanesFullFor(active)) {
+      if (lanesFull) {
         waitForLane(id, active);
       } else {
         deferWait(active);
@@ -846,7 +827,7 @@ bool Engine::admitQueued(double now) {
     const bool stoodRefused = active.refusedResources;
     bool quota = active.resourceWait.diskQuota;
     if (resourceRetryReady(active, now)) {
-      if (lanesFullFor(active)) {
+      if (lanesFull) {
         if (!laneSought) {
           laneSought = true;
           if (preemptBelow(yieldsAs(active), now)) {
@@ -1665,7 +1646,7 @@ Engine::Prepared Engine::prepare(const BatchPlan &plan, std::vector<ModelBatchIt
     claim.governor = &governor();
     claim.id = governor().ledger().open(
         {.cls = inService ? ClaimClass::InService : ClaimClass::Optional,
-         .timing = NeedTiming::Immediate});
+         .timing = NeedTiming::Immediate, .packedTrim = cache_.packsWindows()});
     const MemoryGovernor::Scope scope(governor(), claim.id);
     static_cast<void>(cache_.trimWindows());
     for (Need need = governor().need(claim.id); need.bytes; need = governor().need(claim.id)) {
@@ -1884,13 +1865,15 @@ std::vector<LaneShape> Engine::laneShapes(std::span<const PrefillAdmission> cand
 }
 
 uint64_t Engine::workEndOf(const Request &active, const BatchItem &scheduled,
-                           bool prefill) noexcept {
+                           bool prefill) const noexcept {
   uint64_t workEnd = active.exactTokens.size() + model::ExecutionLimits::targetVerifyRows;
   if (prefill) {
     workEnd = scheduled.promptOffset + scheduled.tokenCount;
-    if (active.stateBoundaryCursor < active.stateBoundaries.size())
-      workEnd = std::min<uint64_t>(
-          workEnd, active.stateBoundaries[active.stateBoundaryCursor].tokens);
+    if (active.stateBoundaryCursor < active.stateBoundaries.size()) {
+      const uint32_t boundary = active.stateBoundaries[active.stateBoundaryCursor].tokens;
+      if (boundary != promptReplayBoundary(active) || !model_.commandLimits().streamsWeights)
+        workEnd = std::min<uint64_t>(workEnd, boundary);
+    }
   }
   return workEnd;
 }

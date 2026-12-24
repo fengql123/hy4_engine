@@ -1,4 +1,4 @@
-# Derived from Splash (Apache-2.0): dev/tests/server/test_request_failures.py at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+# Derived from Splash (Apache-2.0): dev/tests/server/test_request_failures.py at upstream commit d40c250f. Modified for the Hy4 engine.
 import http.client
 import io
 import json
@@ -477,7 +477,7 @@ class RequestFailureTests(HarnessTestCase):
         # the server's own: logged, answered with 500, and the job it
         # submitted is cancelled.
         systemone = {
-            "model": "f4s",
+            "model": "hy4",
             "state": "evidence",
             "questions": {"supported": {"type": "noul"}},
         }

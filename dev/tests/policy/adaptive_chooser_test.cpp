@@ -6,7 +6,6 @@
 // fixed uniform shape (k rows each, all verified) on the same randomness (draws indexed by pass, request and depth).
 // usage: adaptive_chooser_test [devices]   (default 24; prints one line per device and N, then the summary)
 #include "draft/AdaptiveChooser.hpp"
-#include "draft/StepCosts.hpp"
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -22,8 +21,8 @@ namespace {
 bool gTrace=false;
 // ---- unit checks ------------------------------------------------------------------------------------------------
 void units() {
-    for (uint32_t h:{0u,100u,2047u,2048u,2300u,4095u,4096u,9000u,70000u})
-        assert(ad::contextBucket(h)==splash::model::StepCosts::Online::bucket(h));
+    for (auto [h,b]:{std::pair{0u,0u},{2047u,0u},{2048u,2048u},{4095u,2048u},{4096u,4096u},{70000u,65536u}})
+        assert(ad::contextBucket(h)==b);
     // A line is identified from varied rows and keeps its slope while the rows stop varying.
     ad::Fit<2> f;
     for (int i=0;i<200;++i) {const double r=1+i%6; f.observe({1,r},25+5.6*r);}
@@ -100,6 +99,7 @@ struct Workload {
     double base=0.75,decline=0.03,spread=0.1,drift=0.01,streak=0.01,bias=0.3,kappa=6;
     uint64_t seed=1;
     double forcedStreak=0;  // passes from 0 with every request's rates x 0.05 (a cold streak of rejections)
+    uint32_t slow=0;        // passes from 0 on a disturbed machine: the GPU at half speed, every wait x 60
     // per pass and request: conditional rates by depth
     std::vector<std::vector<std::array<double,ad::kDepths>>> q;
     // per pass, request, depth: the token's true chance, its draw, the drafter's confidence
@@ -133,6 +133,16 @@ struct Workload {
     }
 };
 
+// Pass t of the workload on the device.
+Ms passAt(const Device &d,const Workload &w,uint32_t t,const std::vector<uint32_t> &verified,const std::vector<uint32_t> &drafted) {
+    Ms m=passMs(d,w.seed*100000+t,w.n,verified,drafted);
+    if (t<w.slow) {
+        m.model*=2; m.draft*=2; m.wait*=60;
+        m.wall=m.model+m.draft+m.wait;
+    }
+    return m;
+}
+
 struct Result {double tokens=0,ms=0; std::vector<double> passTok,passMs; uint32_t longestIdle=0; uint64_t probes=0;
     uint64_t verified=0,accepted=0,drafted=0; double predErr=0; uint64_t predN=0; double expA=0,expB=0;};
 
@@ -160,11 +170,11 @@ Result run(const Device &dev,const Workload &w,uint32_t k,uint64_t seed) {
         if (k) verified=drafted;
         else {
             std::vector<uint32_t> none(w.n,0);
-            Ms probe=passMs(dev,w.seed*100000+t,w.n,none,drafted);  // the drafter's wall as the engine measures it before stage B
+            Ms probe=passAt(dev,w,t,none,drafted);  // the drafter's wall as the engine measures it before stage B
             const auto b=ch.stageB(asks,a,drafted,cs,probe.draft);
             for (uint32_t i=0;i<w.n;++i) verified[i]=b.rows[i]-1;
             // passMs below draws a new drafter time; use this one for consistency
-            Ms m=passMs(dev,w.seed*100000+t,w.n,verified,drafted);
+            Ms m=passAt(dev,w,t,verified,drafted);
             m.draft=probe.draft;
             m.wall=m.model+m.draft+m.wait;
             uint32_t commits=w.n;
@@ -198,7 +208,7 @@ Result run(const Device &dev,const Workload &w,uint32_t k,uint64_t seed) {
             res.longestIdle=std::max(res.longestIdle,t>200 ? idleRun : 0u);
             continue;
         }
-        Ms m=passMs(dev,w.seed*100000+t,w.n,verified,drafted);
+        const Ms m=passAt(dev,w,t,verified,drafted);
         uint32_t commits=w.n;
         for (uint32_t i=0;i<w.n;++i) {
             uint32_t acc=0;
@@ -240,11 +250,12 @@ Case evaluate(const Device &dev,Workload w,uint64_t seed,bool print,const char *
         std::printf("SUMS adapt tok %.0f ms %.0f fixed tok %.0f ms %.0f drafting passes %u\n",ta,ma,tf,mf,big);
     }
     // Cold start: the first pass p whose next two 32-pass windows are both within 5% of the best fixed shape there.
+    // Counted from the end of a disturbed start.
     uint32_t cold=w.passes;
-    for (uint32_t p=0;p+64<=w.passes;++p) {
+    for (uint32_t p=w.slow;p+64<=w.passes;++p) {
         const auto &bf=fixed[bestK-1];
         if (windowRate(adapt,p,p+32)>=0.95*windowRate(bf,p,p+32) && windowRate(adapt,p+32,p+64)>=0.95*windowRate(bf,p+32,p+64)) {
-            cold=p;
+            cold=p-w.slow;
             break;
         }
     }
@@ -297,6 +308,19 @@ int main(int argc,char **argv) {
         worstStreak=std::min(worstStreak,c.ratio);
         if (c.bestK>1 && c.idle>ad::kProbeCap+1) ++stuck;
     }
+    // A machine disturbed for the first passes (MEASURED 12-24: waits of 200-440 ms a drafting pass, the GPU at half
+    // speed), as it always is afterwards: what was learned there must not outlive it.
+    double worstSlow=1e9;
+    uint32_t slowBack=0;
+    for (uint32_t n:{1u,2u,4u,8u}) {
+        Workload w;
+        w.n=n; w.base=0.8; w.slow=130; w.seed=900+n;
+        const Case c=evaluate(Device{},w,700+n,true,"slow start");
+        worstSlow=std::min(worstSlow,c.ratio);
+        slowBack=std::max(slowBack,c.cold);
+        if (c.bestK>1 && c.idle>ad::kProbeCap+1) ++stuck;
+    }
+    std::printf("SLOW START min %.4f, within 5%% of the best shape %u passes after it at the latest\n",worstSlow,slowBack);
     // a5: a device whose proposals are cheap and rows dear (asking widely and verifying few pays), and its mirror.
     double worstSkew=1e9;
     for (int mirror=0;mirror<2;++mirror)
@@ -315,7 +339,7 @@ int main(int argc,char **argv) {
     std::sort(colds.begin(),colds.end());
     std::printf("SUMMARY cases %zu ratio min %.4f median %.4f; streak min %.4f; cold-start passes median %u p90 %u max %u; stuck %d\n",
                 ratios.size(),worst,ratios[ratios.size()/2],worstStreak,colds[colds.size()/2],colds[colds.size()*9/10],worstCold,stuck);
-    const bool pass=worst>=0.97 && worstStreak>=0.97 && stuck==0;
+    const bool pass=worst>=0.97 && worstStreak>=0.97 && worstSlow>=0.97 && stuck==0;
     std::printf("%s\n",pass ? "adaptive chooser simulator passed" : "adaptive chooser simulator FAILED");
     return pass ? 0 : 1;
 }

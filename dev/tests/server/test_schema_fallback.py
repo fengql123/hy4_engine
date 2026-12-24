@@ -1,4 +1,4 @@
-# Derived from Splash (Apache-2.0): dev/tests/server/test_schema_fallback.py at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+# Derived from Splash (Apache-2.0): dev/tests/server/test_schema_fallback.py at upstream commit d40c250f. Modified for the Hy4 engine.
 import copy
 import json
 from itertools import product
@@ -340,7 +340,7 @@ class SchemaFallbackTests(HarnessTestCase):
                 tokenizer.fragments[10] = '{"x":["Paris","Paris"]}'
                 tokenizer.backend_tokenizer = byte_backend(tokenizer.fragments)
                 function = {"name": "weather", "parameters": schema}
-                body = {"model": "f4s", "stream": stream}
+                body = {"model": "hy4", "stream": stream}
                 if path == "/v1/responses":
                     body.update(
                         input="hello",

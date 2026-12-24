@@ -1,4 +1,4 @@
-# Derived from Splash (Apache-2.0): dev/tests/server/test_prompt_progress.py at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+# Derived from Splash (Apache-2.0): dev/tests/server/test_prompt_progress.py at upstream commit d40c250f. Modified for the Hy4 engine.
 import json
 import unittest
 
@@ -50,7 +50,7 @@ class PromptProgressTests(unittest.TestCase):
                         harness = Harness(runtime)
                         try:
                             body = {
-                                "model": "f4s",
+                                "model": "hy4",
                                 "stream": True,
                                 "return_progress": enabled,
                                 "max_tokens": 8,
@@ -201,7 +201,7 @@ class PromptProgressTests(unittest.TestCase):
         for path, extra, message in cases:
             with self.subTest(path=path, extra=extra):
                 body = {
-                    "model": "f4s",
+                    "model": "hy4",
                     "messages": [{"role": "user", "content": "Hi"}],
                     "prompt": "Hi",
                     "input": "Hi",

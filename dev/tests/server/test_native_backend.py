@@ -1,4 +1,4 @@
-# Derived from Splash (Apache-2.0): dev/tests/server/test_native_backend.py at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+# Derived from Splash (Apache-2.0): dev/tests/server/test_native_backend.py at upstream commit d40c250f. Modified for the Hy4 engine.
 import array
 import dataclasses
 import itertools
@@ -262,11 +262,11 @@ class NativeBackendContractTests(unittest.TestCase):
     def test_http_fields_reach_native_generation_request(self):
         transport, runtime = self.make_transport()
         app = make_frontend(
-            DigitTokenizer(), transport, "f4s", 128, 10, 2
+            DigitTokenizer(), transport, "hy4", 128, 10, 2
         )
         job = app.prepare(
             {
-                "model": "f4s",
+                "model": "hy4",
                 "messages": [{"role": "user", "content": "hello"}],
                 "reasoning_effort": "none",
                 "max_completion_tokens": 19,
@@ -346,11 +346,11 @@ class NativeBackendContractTests(unittest.TestCase):
         )
         transport, _runtime = self.make_transport(native)
         app = make_frontend(
-            DigitTokenizer(), transport, "f4s", 128, math.inf, 2
+            DigitTokenizer(), transport, "hy4", 128, math.inf, 2
         )
         self.assertEqual(app.request_deadline({"timeout": 5}, 10), 15)
         job = app.prepare(
-            {"model": "f4s", "messages": [{"role": "user", "content": "hello"}]},
+            {"model": "hy4", "messages": [{"role": "user", "content": "hello"}]},
             deadline=FOREVER,
         )
         self.assertEqual(

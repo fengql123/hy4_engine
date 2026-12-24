@@ -1,17 +1,15 @@
-// The q8 'hq' / 'l' attention kernel template (hy4_attend_tc.metal), included twice: once with the 8 per-lane page
-// tables bound (Splash's lane bindings, table1..table7 at 11..17) as mla_attend_tc_q8hq, once with the lanes' page
-// tables reached through one address table (HY4_LANE_TABLE: constant ulong lane_table[width] at 11) as
-// mla_attend_tc_q8lt. The includer defines HY4_Q8HQ_FN (the template's name), HY4_Q8HQ_LANE_ARGS (the arguments
+// The attention templates bind one page table per lane (table1..table7 at 11..17).
+// The includer defines HY4_Q8HQ_FN (the template name), HY4_Q8HQ_LANE_ARGS (the arguments
 // after the parameters, each ending in a comma) and HY4_Q8HQ_PICK(lane) (that lane's page table). Not guarded (included twice).
 // Pack: a layer no window bounds may hold packed pages (kv_pack.h); their chunks are decoded into the stage.
-// A third inclusion defines HY4_Q8HQ_GATHERED: the packed groups a row attends lie decoded in a scratch (hy4_kv_need,
+// The second inclusion defines HY4_Q8HQ_GATHERED when the packed groups a row attends are decoded in scratch (hy4_kv_need,
 // hy4_kv_gather; need, scratch among its lane arguments), and a slot with kGathered set is a token of it.
 #ifdef HY4_Q8HQ_GATHERED
 #define HY4_Q8HQ_KEY(s, scales) tc_key8_gathered(s, table, kv, p.extent_pages, p.layer_offset, scales, scratch)
 #else
 #define HY4_Q8HQ_KEY(s, scales) tc_key8<Pack>(s, table, kv, p.extent_pages, p.layer_offset, scales)
 #endif
-template <int Tag, bool HalfQ = true, bool Skip = true, bool Lanes = false, bool Pack = false>
+template <int Tag, bool Lanes = false, bool Pack = false>
 kernel void HY4_Q8HQ_FN(device const float *q_latent [[buffer(0)]],
                                device const Hy4Act *q [[buffer(1)]],
                                device const Hy4RowInfo *rows [[buffer(2)]],
@@ -28,7 +26,6 @@ kernel void HY4_Q8HQ_FN(device const float *q_latent [[buffer(0)]],
                                ushort sg [[simdgroup_index_in_threadgroup]],
                                ushort lane [[thread_index_in_simdgroup]],
                                ushort tid [[thread_index_in_threadgroup]]) {
-  threadgroup half qh[HalfQ ? kTcHeads * HY4_Q_LATENT : 1];
   threadgroup float scores[kTcHeads * kTcBlock];
   threadgroup int8_t stages[kTcSimdgroups][kTcKeys * kTcStep];
   threadgroup uint slots[kTcBlock];
@@ -63,11 +60,6 @@ kernel void HY4_Q8HQ_FN(device const float *q_latent [[buffer(0)]],
   const uint spans = chosen ? HY4_INDEX_LIST * HY4_INDEX_GROUP : info.history - lo;
   const uint keys_seen = spans + popcount(info.ancestors);
   const TcAddressing8 kv(SplashKvLayer{p.extent_pages, p.layer_offset}, 0);
-  if (HalfQ) {
-    device const float4 *src = reinterpret_cast<device const float4 *>(q_latent + (ulong(row) * p.heads + h0) * HY4_Q_LATENT);
-    threadgroup half4 *dst = reinterpret_cast<threadgroup half4 *>(qh);
-    for (uint i = tid; i < kTcHeads * HY4_Q_LATENT / 4; i += kTcSimdgroups * 32) dst[i] = half4(src[i]);
-  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   constexpr auto ds = matmul2d_descriptor(kTcHeads, kTcKeys, kTcStep, false, true, false,
@@ -80,11 +72,8 @@ kernel void HY4_Q8HQ_FN(device const float *q_latent [[buffer(0)]],
   tensor<threadgroup int8_t, dextents<int, 2>, tensor_inline> st(stage, dextents<int, 2>{int(kTcStep), int(kTcKeys)},
                                                                  array<int, 2>{1, int(kTcStep)});
   auto kb = st.slice<kTcStep, kTcKeys>(0, 0);
-  tensor<threadgroup half, dextents<int, 2>, tensor_inline> qh_t(qh, dextents<int, 2>{int(HY4_Q_LATENT), int(kTcHeads)},
-                                                                 array<int, 2>{1, int(HY4_Q_LATENT)});
-  auto qd_t = tensor(const_cast<device float *>(q_latent) + (ulong(row) * p.heads + h0) * HY4_Q_LATENT,
+  auto qa = tensor(const_cast<device float *>(q_latent) + (ulong(row) * p.heads + h0) * HY4_Q_LATENT,
                      dextents<int, 2>{int(HY4_Q_LATENT), int(kTcHeads)}, array<int, 2>{1, int(HY4_Q_LATENT)});
-  auto qa = [&]() { if constexpr (HalfQ) return qh_t; else return qd_t; }();
   auto qa0 = qa.template slice<kTcStep, kTcHeads>(0, 0);
   tensor<threadgroup half, dextents<int, 2>, tensor_inline> pt(probk, dextents<int, 2>{int(kTcBlock), int(kTcHeads)},
                                                                array<int, 2>{1, int(kTcBlock)});
@@ -207,7 +196,7 @@ kernel void HY4_Q8HQ_FN(device const float *q_latent [[buffer(0)]],
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (!Skip || grew)
+    if (grew)
 #pragma unroll
     for (ushort e = 0; e < o0.get_capacity(); ++e) {
       if (!o0.is_valid_element(e)) continue;

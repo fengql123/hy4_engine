@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): runtime/model/SsdReaders.hpp at upstream commit d40c250f. Unchanged.
+// Derived from Splash (Apache-2.0): runtime/model/SsdReaders.hpp at upstream commit d40c250f. Modified for the Hy4 engine.
 #pragma once
 
 // The engine's one pool of SSD readers, which RuntimeResources owns: the
@@ -66,6 +66,8 @@ public:
     [[nodiscard]] size_t taken() const noexcept { return limit_.load(std::memory_order_acquire); }
     // Whether task `index` ended, its last try.
     [[nodiscard]] bool ended(size_t index) const noexcept { return ends_[index].load(std::memory_order_acquire); }
+    // Returns once task `index`, which a reader took, ended.
+    void await(size_t index);
     // Whether task `index` failed twice; call once it ended.
     [[nodiscard]] bool failed(size_t index) const;
     // Its first failure, or null.
@@ -105,6 +107,8 @@ public:
     // count_, or the tasks taken before stop().
     std::atomic<size_t> limit_;
     std::atomic<uint64_t> retries_{0};
+    // The threads in await(), which each task's end then wakes.
+    std::atomic<unsigned> awaited_{0};
     mutable std::mutex mutex_;
     std::condition_variable changed_;
     std::vector<std::pair<size_t, std::exception_ptr>> failures_;

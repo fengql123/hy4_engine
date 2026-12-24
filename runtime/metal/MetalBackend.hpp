@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): runtime/metal/MetalBackend.hpp at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+// Derived from Splash (Apache-2.0): runtime/metal/MetalBackend.hpp at upstream commit d40c250f. Modified for the Hy4 engine.
 #pragma once
 #include "device/WeightPolicy.hpp"
 
@@ -218,10 +218,13 @@ struct HostStepTiming {
 };
 
 // What the GPU does through a host step (EventStep::Kind::Host): it idles,
-// or one GPU thread spins through the step and keeps it awake.
+// or one GPU thread spins through the step and keeps it awake. An Early step
+// does not wait for the GPU: it runs once the step before it returned, and
+// where it returned in time the GPU goes on without a stop.
 enum class HostStepGpu : uint8_t {
   Idle,
   Awake,
+  Early,
 };
 
 // A Metal command buffer of a command's dispatches that the backend encodes
@@ -286,7 +289,10 @@ public:
 // CPU end it through a memory scope Metal's public headers leave out, so the
 // backend checks, before the first command with an awake step, that it does;
 // without that library, or if it does not, awake steps run as plain ones, with
-// a warning. The steps of the committed commands run in order on one thread of
+// a warning. An Early step's work runs beside the work before the step, whose
+// results it does not read: it waits for something of the CPU's (the end of
+// reads begun by the step before), and the work before it uses no 128-byte line
+// it writes. The steps of the committed commands run in order on one thread of
 // the backend's while the submitting thread goes on, so `work` must not call
 // the backend: it touches buffer contents and its own state only. It may also
 // run after submitCommandAsync or wait() threw (its encoding failed after its
@@ -342,14 +348,11 @@ struct EventStep {
   // A Held step's dispatches from `before` on, encoded into `heldBuffer`.
   size_t held = 0;
   std::shared_ptr<HeldBuffer> heldBuffer{};
-  // HY4_CC_GUESS_BESIDE: a host step's beside buffer signals `besideEvent` with `besideValue` after its first
+  // A host step's beside buffer signals `besideEvent` with `besideValue` after its first
   // `besideSignal` beside dispatches (0: no signal), which then end a buffer of their own.
   size_t besideSignal = 0;
   SharedEvent besideEvent{};
   uint64_t besideValue = 0;
-  // Optional attribution in a separate diagnostic with extra boundaries.
-  enum class Mark : uint8_t { None, KvAppend, Attention };
-  Mark mark=Mark::None;
 };
 
 // What one submission encodes: its dispatches in order, and the event steps
@@ -377,7 +380,6 @@ struct CommandTiming {
   double heldSeconds = 0.0;
   double forecastSeconds = 0.0; // dedicated pre-signal buffers, already in busySeconds
   unsigned heldRuns = 0;
-  double kvSeconds = 0.0, attentionSeconds = 0.0;
   // Optional diagnostic only. AwakeClock seconds between adjacent buffers.
   struct Gap { double begin, end; };
   std::shared_ptr<std::vector<Gap>> gaps{};
@@ -414,9 +416,6 @@ private:
 };
 
 using CommandCompletion = std::function<void()>;
-// Single-use on the submitting thread. Discarding an unstarted command
-// releases its buffers without notifying a runner or touching the GPU.
-using EncodedCommand = std::function<CommandTicket(CommandCompletion)>;
 
 // Bytes one allocation added between two memoryStats() readings.
 [[nodiscard]] inline uint64_t allocationDelta(uint64_t before, uint64_t after) {
@@ -480,7 +479,7 @@ public:
                         double commandTimeoutSeconds = kCommandTimeoutSeconds);
   ~MetalBackend();
   // Call during startup, before preparing the first model pipeline.
-  void installWeightPrograms(std::span<const ExpertProgram> layers, bool integerPrefill=false);
+  void installWeightPrograms(std::span<const ExpertProgram> layers);
   // Invoked before allocations and submissions; may throw to stop bootstrap.
   void setOperationGuard(std::function<void()> guard);
   // Asked between the slices of a ticket's wait(); true gives up the wait as
@@ -577,34 +576,26 @@ public:
   // invariant.
   [[nodiscard]] CommandTicket
   submitCommandAsync(const Command &command, CommandCompletion completion = {});
-  [[nodiscard]] EncodedCommand encodeNext(const Command &command);
-  [[nodiscard]] uint64_t bindingGeneration() const noexcept;
   // A command of these dispatches without event steps: one command buffer.
   [[nodiscard]] CommandTicket
   submitCommandAsync(std::span<const ComputeDispatch> dispatches,
                      CommandCompletion completion = {});
-  // A command in two parts, of a caller whose first work can go before the
-  // rest is built: `first`, which has no event steps, is encoded into a
-  // command buffer and committed, and then `rest` gives the command's other
-  // part, which is prepared and encoded after it as a command's is, so the
-  // GPU runs the first part while the host builds, validates and encodes the
-  // second. It is one command to the gate, the watchdog and its ticket, whose
-  // GPU time runs from the first part's start to the second's end, and
-  // whose wall time holds the building of the second. `rest` runs once, on
-  // the submitting thread, while the GPU may run the first part: it reads
-  // nothing that part writes, writes no 128-byte line of a buffer that part
-  // uses (the GPU's cache line, as a host step's work beside its dispatches,
-  // EventStep), and submits nothing; what its command points at stays until
-  // this returns. Where `rest` throws, or its command is refused as a
-  // command is before any of it is encoded, the command is its first part
-  // alone: this waits for that part to end and then throws the reason, the
-  // completion not notified and nothing left in flight, so a caller's
-  // mistake in the second part costs the backend no more than in a command
-  // built whole. An encoding that fails later is any command's (the backend
-  // is then unhealthy).
+  // A command built in parts while the GPU runs the parts before: `next` gives
+  // the command's parts in order, and an empty one after the last. Each part is
+  // prepared and encoded as a command is, behind the part before it in the
+  // same command buffer, so where the parts are cut changes nothing the GPU
+  // does; each buffer an event step ends goes to the GPU as its encoding ends.
+  // It is one command to the gate, the watchdog and its ticket. `next` runs on
+  // the submitting thread while the GPU may run the parts before: it reads
+  // nothing they write, writes no 128-byte line of a buffer they use, and
+  // submits nothing; what a part points at stays until `next` is called again
+  // or this returns. Where `next` throws, or its part is refused as a command
+  // is before any of it is encoded, the command is the parts before it alone:
+  // this waits for those to end and then throws the reason, the completion not
+  // notified and nothing left in flight. An encoding that fails later is any
+  // command's (the backend is then unhealthy).
   [[nodiscard]] CommandTicket
-  submitCommandPartsAsync(const Command &first, const std::function<Command()> &rest,
-                          CommandCompletion completion = {});
+  submitCommandPartsAsync(const std::function<Command()> &next, CommandCompletion completion = {});
 
   // Startup: compiles now the pipelines a later submission of these
   // dispatches would compile. Validates them as submission does and throws

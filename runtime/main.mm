@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): runtime/main.mm at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+// Derived from Splash (Apache-2.0): runtime/main.mm at upstream commit d40c250f. Modified for the Hy4 engine.
 #include "hy4/Activation.hpp"
 #include "metal/CommandGraph.hpp"
 #include "metal/kernels/hy4/hy4_abi.h"
@@ -37,7 +37,7 @@ struct Options {
     uint32_t context=65536,lanes=Limits::defaultLanes;
     uint64_t limit=0,expert=0,disk=UINT64_MAX,writes=0;
     double share=0.5,idle=600; // --decode-share: Splash's default (user 12-21: back to the fork's 0.5; the flag stays)
-    bool retain=true,verifyAll=false,integer=false;
+    bool retain=true,verifyAll=false;
     Options(int argc,char **argv) {
         if (argc<5 || std::string_view(argv[1])!="serve-native")
             throw std::invalid_argument("expected serve-native WEIGHT_DIRECTORY CONTEXT MEMORY [DISK]");
@@ -64,7 +64,6 @@ struct Options {
             else if (flag=="--cache-dir") cacheRoot=fs::absolute(value);
             else if (flag=="--verify-rows") verifyAll=value=="all";
             else if (flag=="--decode-share") share=std::stod(value);
-            else if (flag=="--activations") integer=value=="int8";
             else if (flag=="--idle-release") idle=value=="off"?INFINITY:std::stod(value);
             else if (flag=="--relaunch-context") context=std::stoul(value);
             // Lossy, off by default: the flag sets HY4_EXPERT_BIAS before anything reads it.
@@ -98,8 +97,7 @@ std::string kernelTableKey(const Options &o,const DeviceCapabilities &device,uin
     std::string key=device.deviceName+"/family"+std::to_string(device.appleGpuFamily)+"/cores"+
                     std::to_string(device.gpuCoreCount)+"/os"+build+"/engine"+(binary?hexDigest(binary):"unknown")+
                     "/weights"+(manifest?hexDigest(manifest):"unknown")+"/rows"+std::to_string(maxRows)+
-                    "/max"+(std::getenv("HY4_CALIB_MAX_ROWS")?std::string(std::getenv("HY4_CALIB_MAX_ROWS")):std::string("all"))+
-                    "/v1"+(std::getenv("HY4_CALIB_EXPERTS") && std::string_view(std::getenv("HY4_CALIB_EXPERTS"))=="0"?"-noexperts":"");
+                    "/maxall/v1";
     for (auto &c:key) if (c==' ' || c=='\n') c='_';
     return key;
 }
@@ -114,25 +112,18 @@ std::string cacheNamespace(const Options &o,const kv::Layout &layout,const metal
     }
     // This version binds the cache to the target's KV representation and
     // checkpoint semantics. Change it if either layout or math changes.
-    std::string version=(w::fullPrecision()?"f4s-mla-f32-v3/":"f4s-mla-bf16-v3/")+std::to_string(layout.bytesPerModelPage());
-    version+=(policy.integerPrefill?"/int8/":"/float/")+std::to_string(tile);
-    if (w::p1Arithmetic()) version+="/p1i-c/"+std::to_string(w::mixThreads());
-    if (w::projectionMode()=="matrix") version+="/mla64";
-    if (w::projectionMode()=="core") version+="/mla64-range";
-    if (policy.matrixRouter) version+="/p1i-wide-v1";
+    std::string version="hy4-mla-f32-v3/"+std::to_string(layout.bytesPerModelPage());
+    version+="/float/"+std::to_string(tile);
+    version+="/p1i-c/1024";
+    version+="/p1i-wide-v1";
     if (policy.projection.matrixEdge)
         version+="/edges-"+std::to_string(policy.projection.matrixEdge)+"-"+
                  std::to_string(policy.projection.linearEdge);
-    if (policy.directKV) version+="/kvb-direct";
-    if (policy.verifyMatrix) version+="/matrix-eight";
+    version+="/kvb-direct/matrix-eight";
     if (policy.splitAttentionRows==16) version+="/tc16";
     version+="/strip-tail-v2/"+std::to_string(policy.stripRows);
-    if (policy.fixedStripSplits)
-        version+="/strip-reductions-and-tails";
-    version+=w::affineKv()?"/kv8":"/kv16";
-    if (w::kvInt8()) version+="/pages-int8-lr";  // one scale for the latent, one for the rope key
+    version+="/kv8/pages-int8-lr";
     if (w::kvPack4()) version+="/slim-pack4m";
-    if (w::kvQdq()) version+="/pages-bf16-qdq";
     // Routing penalty: decode under the routing penalty writes different KV; never share pages with exact routing.
     if (w::expertBias()>0) version+="/ebias-"+std::to_string(w::expertBias());
     // a measured kernel choice can change the arithmetic of decode rows (and of a prompt's short tail):
@@ -194,13 +185,10 @@ public:
 int serve(const Options &options) {
     FdTransport transport(STDIN_FILENO,STDOUT_FILENO);
     ShutdownSignals signals(transport);
-#ifndef HY4_PROBE
-    if (!w::p1Arithmetic() || w::mixThreads()!=1024 || (w::projectionMode()!="0" && w::projectionMode()!="ref"))
-        throw std::invalid_argument("the Hy4 server requires P1i arithmetic with the original stream reduction");
-#endif
     auto m=format::Manifest::load(options.root);
+    // Manifest::load already requires a digest match to the explicitly pinned private pack.
     if (m.name!=w::Descriptor::weight)
-        throw std::invalid_argument("expected the F4s manifest");
+        throw std::invalid_argument("expected the Hy4 manifest");
     auto config=options.root/"tokenizer/config.json";
     NSData *json=[NSData dataWithContentsOfFile:[NSString stringWithUTF8String:config.c_str()]];
     NSDictionary *text=json?[NSJSONSerialization JSONObjectWithData:json options:0 error:nil][@"text_config"]:nil;
@@ -210,10 +198,10 @@ int serve(const Options &options) {
     uint32_t eos=[text[@"eos_token_id"] unsignedIntValue];
     metal::MetalBackend gpu;
     auto &device=gpu.capabilities();
-    auto policy=metal::WeightPolicy::select(device,options.integer);
+    auto policy=metal::WeightPolicy::select(device);
     auto tile=w::tileCapacity(policy);
     std::cerr<<"MEASURED resolved tile strip fixed "<<tile<<" "<<policy.stripRows
-             <<" "<<policy.fixedStripSplits<<"\n";
+             <<" 0\n";
     uint64_t requested=0;
     if (const char *raw=std::getenv("HY4_MEMORY_LIMIT_BYTES")) {
         const std::string_view value(raw);
@@ -230,26 +218,26 @@ int serve(const Options &options) {
     // may never bypass the host margin on a memory-limited installation.
     if (requested)
         limit=std::min(limit,EngineMemoryPolicy::hardBudgetBytes(device.recommendedMaxWorkingSetBytes,0,physical));
-    // Leave room for the OS and compiler below the shared Mac's external wired watchdog.
+    // An optional lower cap leaves memory for other workloads.
     if (const char *safe=std::getenv("HY4_SHARED_METAL_LIMIT"))
         limit=std::min<uint64_t>(limit,std::stoull(safe));
     std::vector<metal::ExpertProgram> programs;
     for (auto &[i,l]:m.experts) programs.push_back({i,l.hidden,l.definitions()});
-    gpu.installWeightPrograms(programs,policy.integerPrefill);
-    auto warm=std::getenv("HY4_WARMUP");
-    if (!warm || std::string_view(warm)!="0") {
-        auto direct=std::getenv("HY4_DIRECT_BF16");
-        auto [classes,plans]=ops::ExecutionPlans{policy,m,tile}.prepare(gpu,direct && std::string_view(direct)=="1");
+    gpu.installWeightPrograms(programs);
+    // The weight pipelines of the kernels the policy selects now. Called again once the measured kernel table has
+    // changed that selection: only the pipelines the table adds are created then.
+    const auto prepareWeightPipelines=[&] {
+        return ops::ExecutionPlans{policy,m,tile}.prepare(gpu);
+    };
+    {
+        auto [classes,plans]=prepareWeightPipelines();
         std::cerr<<"MEASURED startup row classes and weight pipelines "<<classes<<" "<<plans<<"\n";
-        // Attention pipelines the KV format's default kernels select (decode, verify blocks, drafter, short
-        // history, prefill tile): created here, not by the first pass that needs them (a fresh engine's first
-        // verify passes otherwise paid 0.7-1.8 s of compilation; THROUGHPUT3_A4.md).
+        // Prepare the attention pipelines for decode, verify blocks, drafting, short histories and prefill.
         std::vector<metal::ComputeDispatch> attention;
-        const std::string q=w::kvSuffix(), l=w::kvInt8()?"l":"";
-        for (std::string name:{"hy4_mla_attend_tc"+q+l,std::string(w::kvInt8()?"hy4_mla_attend_tcw_q8l":"hy4_mla_attend_tcw"),
-                               "hy4_mla_w1"+q+l,"hy4_mla_draft"+q+l,std::string("hy4_mla_merge"),
-                               std::string(w::kvInt8()?"hy4_kv_int8":"hy4_kv_affine"),
-                               "p1_short"+q,"p1_short16"+q,"p1_short8"+q,"p1_range"+q}) {
+        for (const char *name:{"hy4_mla_attend_tc_q8l","hy4_mla_attend_tcw_q8l",
+                               "hy4_mla_w1_q8l","hy4_mla_draft_q8l","hy4_mla_merge","hy4_kv_int8",
+                               "p1_short_q8","p1_short16_q8","p1_short8_q8","p1_range_q8",
+                               "win_gather_q8","win_scores","win_values"}) {
             metal::ComputeDispatch d;
             d.pipelineName=name;
             d.threadgroups={1,1,1}; d.threadsPerThreadgroup={32,1,1};
@@ -261,42 +249,39 @@ int serve(const Options &options) {
         // of an 8,232-token prompt) and p1_absorb_r8 (8-row verify) were late in every run
         // (17 ms cold shader cache, 0.5 ms warm).
         // host_step_wait is the backend's own (created by its first host step, 0.1-0.2 ms).
-        for (const char *name:{"f4s_scatter","hy4_add","hy4_best_blocks","hy4_best_finish","hy4_dfly_rows",
-                               "hy4_gated_add","hy4_hyper_post","hy4_index_pending","hy4_index_pool",
+        for (const char *name:{"hy4_scatter","hy4_add","hy4_embed","hy4_choose","draft_spread","draft_norms","draft_correct",
+                               "draft_feedback","hy4_hyper_post","hy4_index_pending","hy4_index_pool",
                                "hy4_index_score","hy4_index_score_prefill","hy4_index_select","hy4_linear_bf16w_f32_bf16",
                                "hy4_linear_dec8_bf16w_f32_f32","hy4_rope","hy4_route","hy4_swiglu","p1_absorb",
-                               "p1_absorb64","p1_absorb_edge","p1_absorb_r4","p1_absorb_r6","p1_absorb_r8","p1_collapse","p1_embed_column",
-                               "p1_embed_row","p1_embed_select","p1_expand","p1_expand64","p1_expand_edge","p1_expand_r2",
+                               "p1_absorb64","p1_absorb_edge","p1_absorb_r4","p1_absorb_r6","p1_absorb_r8","p1_collapse",
+                               "p1_expand","p1_expand64","p1_expand_edge","p1_expand_r2",
                                "p1_expand_r4","p1_index_heads","p1_index_key","p1_index_query1","p1_index_query2",
                                "p1_index_query3","p1_index_query4","p1_index_query5","p1_index_query7",
                                "p1_index_step_1","p1_index_step_2","p1_index_step_3","p1_index_step_4",
                                "p1_index_step_5","p1_index_step_6","p1_index_step_7","p1_index_step_8","p1_linear","p1_linear64","p1_linear_edge",
-                               "p1_mix","p1_qk_ready","p1_residual","p1_rms_bf16_bf16","p1_rms_bf16_f32",
+                               "p1_mix","p1_mix_rows","p1_qk_ready","p1_residual","p1_rms_bf16_bf16","p1_rms_bf16_f32",
                                "p1_rms_f32_f32","p1_streams","p1_tokenHistory","state_copy"}) {
             metal::ComputeDispatch d;
             d.pipelineName=name;
             d.threadgroups={1,1,1}; d.threadsPerThreadgroup={32,1,1};
             attention.push_back(std::move(d));
         }
-        // LANE: the lane-batched kernels (HY4_LANE_BATCH, hy4/Target.cpp), only when they can run.
-        if (const char *e=std::getenv("HY4_LANE_BATCH"); !e || !*e || std::string_view(e)!="0")
-            for (const char *name:{"hy4_kv_int8_lanes","hy4_mla_attend_tc_q8l_lanes","hy4_mla_attend_tcw_q8l_lanes",
-                                   "hy4_mla_w1_q8l_lanes","hy4_index_pool_lanes","hy4_index_pending_lanes",
-                                   "hy4_index_select_lanes","p1_index_step_1_lanes","p1_index_step_2_lanes",
-                                   "p1_index_step_3_lanes","p1_index_step_4_lanes","p1_index_step_5_lanes",
-                                   "p1_index_step_6_lanes","p1_index_step_7_lanes","p1_index_step_8_lanes"}) {
-                metal::ComputeDispatch d;
-                // the table form's names (HY4_LANE_TABLE=1, *_lt) where it has one.
-                d.pipelineName=w::laneTableOn() && std::string_view(name)!="hy4_index_select_lanes"
-                                   ? std::string(name)+"_lt" : std::string(name);
-                d.threadgroups={1,1,1}; d.threadsPerThreadgroup={32,1,1};
-                attention.push_back(std::move(d));
-            }
+        // Prepare all lane-batched decode stages.
+        for (const char *name:{"hy4_kv_int8_lanes","hy4_mla_attend_tc_q8l_lanes","hy4_mla_attend_tcw_q8l_lanes",
+                               "hy4_mla_w1_q8l_lanes","hy4_index_pool_lanes","hy4_index_pending_lanes",
+                               "hy4_index_select_lanes","p1_index_step_1_lanes","p1_index_step_2_lanes",
+                               "p1_index_step_3_lanes","p1_index_step_4_lanes","p1_index_step_5_lanes",
+                               "p1_index_step_6_lanes","p1_index_step_7_lanes","p1_index_step_8_lanes"}) {
+            metal::ComputeDispatch d;
+            d.pipelineName=name;
+            d.threadgroups={1,1,1}; d.threadsPerThreadgroup={32,1,1};
+            attention.push_back(std::move(d));
+        }
         if (w::kvPack4())
             for (std::string name:{std::string("hy4_kv_basis"),std::string("hy4_kv_basis_f32"),std::string("hy4_kv_pack"),std::string("hy4_kv_pack_mean"),std::string("hy4_kv_unpack"),
                                    std::string("hy4_kv_need"),std::string("hy4_kv_gather"),std::string("hy4_mla_attend_tc_q8lg"),
                                    std::string("hy4_mla_attend_tc_q8lp"),
-                                   std::string(w::laneTableOn()?"hy4_mla_attend_tc_q8lp_lanes_lt":"hy4_mla_attend_tc_q8lp_lanes")}) {
+                                   std::string("hy4_mla_attend_tc_q8lp_lanes")}) {
                 metal::ComputeDispatch d;
                 d.pipelineName=name;
                 d.threadgroups={1,1,1}; d.threadsPerThreadgroup={name=="hy4_kv_pack_mean"?96u:name=="hy4_kv_need"||name=="hy4_kv_gather"||name=="hy4_mla_attend_tc_q8lg"?128u:name.starts_with("hy4_kv")?64u:32u,1,1};
@@ -308,41 +293,25 @@ int serve(const Options &options) {
             d.threadgroups={1,1,1}; d.threadsPerThreadgroup={32,1,1};
             attention.push_back(std::move(d));
         }
-        if (auto e=std::getenv("HY4_ATTENTION_WARMUP"); !e || std::string_view(e)!="0") {
-            gpu.preparePipelines(attention);
-            // Kernels only some trees build (R12's batched absorb / edge projection past 8 rows): warmed where present.
-            // They were the only late pipelines of wide concurrent passes.
-            for (const char *name:{"p1_absorb_r8","p1_linear_edge"}) {
-                metal::ComputeDispatch d;
-                d.pipelineName=name;
-                d.threadgroups={1,1,1}; d.threadsPerThreadgroup={32,1,1};
-                try {
-                    gpu.preparePipelines(std::span(&d,1));
-                } catch (const std::exception &error) {
-                    if (std::string_view(error.what()).find("unknown Metal function")==std::string_view::npos) throw;
-                }
+        gpu.preparePipelines(attention);
+        // Warm batched absorb and edge projection for concurrent passes above eight rows.
+        for (const char *name:{"p1_absorb_r8","p1_linear_edge"}) {
+            metal::ComputeDispatch d;
+            d.pipelineName=name;
+            d.threadgroups={1,1,1}; d.threadsPerThreadgroup={32,1,1};
+            try {
+                gpu.preparePipelines(std::span(&d,1));
+            } catch (const std::exception &error) {
+                if (std::string_view(error.what()).find("unknown Metal function")==std::string_view::npos) throw;
             }
         }
         std::cerr<<"MEASURED startup attention and step pipelines "<<attention.size()<<"\n";
     }
-    // Measurement switch: HY4_SSD_READERS sets the SSD reader threads (16 as before; the fork's
-    // kSsdReaders is 32) for the 16 / 32 comparison; nothing else changes.
-    const uint32_t ssdReaders=[]{const char *v=std::getenv("HY4_SSD_READERS");
-        const auto n=v && *v ? uint32_t(std::strtoul(v,nullptr,10)) : 16u; return std::clamp(n,1u,64u);}();
+    const uint32_t ssdReaders=16;
     std::cerr<<"MEASURED ssd readers "<<ssdReaders<<"\n";
     auto readers=std::make_shared<model::SsdReaders>(ssdReaders);
-    if (auto mode=std::getenv("HY4_CACHE_POLICY"); mode && std::string_view(mode)=="fixed") {
-        if (!options.expert || options.expert>limit/2)
-            throw std::invalid_argument("fixed pool diagnostic requires --expert-memory within half the Metal budget");
-    }
-    const auto overridePlaces=std::getenv("HY4_STAGING_PLACES");
-    const auto automaticPlaces=std::max<uint64_t>(2,128*physical/detected);
-    uint64_t places=overridePlaces?std::stoull(overridePlaces):automaticPlaces;
-    if (places<2 || places>m.descriptor.experts)
-        throw std::invalid_argument("staging places outside expert range");
-    if (requested) places=std::min(places,automaticPlaces);
     auto plan=prefetch::StorePlan::make(m,options.expert?std::min(options.expert,limit):limit,
-                                         device.maxBufferLengthBytes,places);
+                                         device.maxBufferLengthBytes);
     // The ENGC key is (routed layer - 1, expert). Validate every position,
     // including holes, before handing the flat size table to the pool.
     std::map<uint32_t,size_t> classes;
@@ -352,7 +321,7 @@ int serve(const Options &options) {
             throw std::invalid_argument("nonrectangular routed directory");
         for (const auto &r:l.records) {
             auto size=plan.sizes.at(index++);
-            if (size!=prefetch::Record{0,{},r.offset,r.size}.slotBytes(plan.slotBlock))
+            if (size!=prefetch::Record{{},r.offset,r.size}.slotBytes())
                 throw std::logic_error("slot and expert disagree");
             ++classes[size];
         }
@@ -361,41 +330,31 @@ int serve(const Options &options) {
     std::cerr<<"MEASURED installation "<<m.name<<" bytes "<<m.bytes<<" slots "<<index
              <<" sizes "<<classes.size()<<" floor "<<plan.floorBytes<<"\n";
     for (auto [size,count]:classes) std::cerr<<"MEASURED slot "<<size<<" count "<<count<<"\n";
-    const uint64_t stagingBytes=places*(uint64_t(plan.largest)+32768);
-    std::cerr<<"MEASURED host staging places bytes "<<places<<" "<<stagingBytes<<"\n";
     if (!options.retain) {
         plan.capBytes=plan.floorBytes;
         plan.chunks.resize(1);
     }
-    prefetch::ExpertStore store(gpu,*readers,m,plan,prefetch::Config::environment(),options.retain);
+    prefetch::ExpertStore store(gpu,*readers,m,plan,options.retain);
     // Runtime::forward requests all logits only for decode. A prefill
     // calls collapse once per lane with one row. Retain general callers'
     // full-tile default, including all-row validation tools.
-    // R11: a decode pass holds at most lanes x the drafter's rows (the sure
+    // A decode pass holds at most lanes x the drafter's rows (the sure
     // row and DFly2's proposals); narrowLate stays as the narrow kernel's
     // row tile, not a cap. targetVerifyRows stays only because the protocol
     // announces simulation blocks of that many tokens (maxSimulationTokens).
     const uint32_t laneRows=std::max<uint32_t>(m.descriptor.draftBlock,1);
-    w::Products products(gpu,m,tile,policy.integerPrefill,
-        requested?std::max<uint32_t>({policy.narrowLate,options.lanes*laneRows,Limits::targetVerifyRows,
-                                     splash::hy4::decodePassRows(policy.narrowLate,options.lanes,laneRows)}):0);
+    const uint32_t passRows=std::max<uint32_t>({policy.narrowLate,options.lanes*laneRows,Limits::targetVerifyRows});
+    w::Products products(gpu,m,tile,passRows);
     const auto beforeWeights=gpu.memoryStats().allocatedBytes;
     w::Weights weights(gpu,m,products,tile,options.context);
     auto nonexpert=gpu.memoryStats().allocatedBytes-beforeWeights;
-#ifdef HY4_PROBE
-    auto fixture=std::getenv("HY4_PROBE_DIR");
-    w::Target target(gpu,weights,products,store,fixture?fixture:"build/probe",tile,true);
-#else
     w::Target target(gpu,weights,products,store,options.root,tile);
-#endif
     const auto targetScratch=gpu.memoryStats().allocatedBytes-beforeWeights-nonexpert;
     // kernel selection measured on this device (HY4_KERNEL_SELECT=measured, the default) for 1..the most
     // rows a decode pass holds, reused from the saved table when its key matches (HY4_KERNEL_RECALIBRATE=1
     // measures again). Its buffers are released before the memory report.
     {
         auto &table=metal::KernelTable::instance();
-        const uint32_t passRows=std::max<uint32_t>({policy.narrowLate,options.lanes*laneRows,Limits::targetVerifyRows,
-                                     splash::hy4::decodePassRows(policy.narrowLate,options.lanes,laneRows)});
         if (table.measuredMode()) {
             const auto started=std::chrono::steady_clock::now();
             const auto key=kernelTableKey(options,device,passRows);
@@ -416,8 +375,7 @@ int serve(const Options &options) {
                          <<table.departures()<<" digest "<<table.digest()<<" seconds "
                          <<std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count()<<"\n";
             } else {
-                const char *e=std::getenv("HY4_CALIB_EXPERTS");
-                const bool experts=!(e && std::string_view(e)=="0") && !std::getenv("HY4_PRIME") && options.retain;
+                const bool experts=options.retain;
                 const auto memoryBefore=gpu.memoryStats();
                 const auto c=target.calibrateKernels(passRows,experts);
                 const auto memoryAfter=gpu.memoryStats();
@@ -437,11 +395,17 @@ int serve(const Options &options) {
                          <<" submits "<<c.submits<<" timings "<<c.timings<<" departures "<<table.departures()
                          <<" digest "<<table.digest()<<" saved "<<(saved?path:std::string("no"))<<"\n";
             }
+            {
+                const auto began=std::chrono::steady_clock::now();
+                const auto plans=prepareWeightPipelines().second;
+                std::cerr<<"MEASURED startup weight pipelines with the kernel table "<<plans<<" seconds "
+                         <<std::chrono::duration<double>(std::chrono::steady_clock::now()-began).count()<<"\n";
+            }
         } else std::cerr<<"MEASURED kernel selection compiled (seed row)\n";
     }
     // Target has packed the index pooling parameters into its own GPU
     // buffer. These four startup sources have no subsequent reader.
-    if (requested) {
+    {
         const auto before=gpu.memoryStats().allocatedBytes;
         for (auto &layer:weights.layers) if (auto &index=layer.attention.indexer) {
             index->keyValue={}; index->keyGate={}; index->positions={}; index->keyNorm={};
@@ -451,10 +415,9 @@ int serve(const Options &options) {
         std::cerr<<"MEASURED allocation index_sources_released "<<saved<<"\n";
     }
     auto layout=w::pagesFor(m);
-    const char *tailFlag=std::getenv("HY4_PROMPT_TAIL");
     // Limit host copies to the byte cost of one KV extent. Charge it
     // before choosing the expert and page split, even while still empty.
-    const size_t tailBytes=(tailFlag && std::string_view(tailFlag)=="0") ? 0 :
+    const size_t tailBytes=
         size_t(layout.minimumExtentPages())*layout.bytesPerModelPage();
     std::cerr<<"MEASURED prompt tail budget "<<tailBytes<<"\n";
     if (w::expertBias()>0) {
@@ -463,20 +426,15 @@ int serve(const Options &options) {
         std::cerr<<"MEASURED "<<text<<"\n";
     }
     uint64_t lookupBytes=0,bank=0,fileBytes=0;
-    std::vector<const void *> expertFiles;
     for (auto &layer:weights.layers) if (layer.tokenHistory)
         lookupBytes+=layer.tokenHistory->lookup.capacity()*sizeof(int32_t);
     for (auto &pair:m.experts) {
         for (auto &r:pair.second.records) bank+=r.size;
-        for (const auto &src:pair.second.sources)
-            if (src && std::find(expertFiles.begin(),expertFiles.end(),src.get())==expertFiles.end()) {
-                fileBytes+=src->bytes();
-                expertFiles.push_back(src.get());
-            }
+        fileBytes+=pair.second.source->bytes();
     }
-    const uint64_t hostHeld=stagingBytes+target.tokenHistoryBytes()+tailBytes+(requested?lookupBytes:0);
+    const uint64_t hostHeld=target.tokenHistoryBytes()+tailBytes+(requested?lookupBytes:0);
     std::cerr<<"MEASURED capacity requested "<<requested<<" detected "<<detected<<" physical "<<physical
-             <<" budget "<<limit<<" staging "<<stagingBytes<<" places "<<places
+             <<" budget "<<limit
              <<" nonexpert "<<nonexpert<<" held "<<hostHeld<<"\n";
     MemoryGovernor governor(gpu,limit,EngineMemoryPolicy::hostAvailableReserveBytes(physical),
         EngineMemoryPolicy::hostSpareReserveBytes(physical),queryHostMemory,0,hostHeld);
@@ -484,68 +442,14 @@ int serve(const Options &options) {
     auto scope=std::make_unique<MemoryGovernor::Scope>(governor,claim);
     auto extent=layout.minimumExtentPages();
     auto count=uint32_t(limit/layout.bytesPerModelPage()/extent)*extent;
-    // The numeric cache test can force real demotions without filling
-    // the whole Mac with KV. Use the production runway as a lower bound.
-    if (const auto *pages=std::getenv("HY4_TEST_KV_PAGES")) {
-        auto cap=std::stoull(pages)/extent*extent;
-        if (cap<Limits::runwayPages(extent,options.lanes) || cap>count)
-            throw std::invalid_argument("invalid KV test page budget");
-        count=static_cast<uint32_t>(cap);
-        std::cerr<<"MEASURED limited KV pages "<<count<<" extent "<<extent
-                 <<" bytes per page "<<layout.bytesPerModelPage()<<"\n";
-    }
     kv::PageStorage pages(gpu,governor.allocationAdmission(),layout,count,extent);
     // Full pages leaving every window are coded into packed Slim ones by the GPU, between commands (PageStorage).
     struct PackCounters {uint64_t pages=0,commands=0; double gpuSeconds=0,wallSeconds=0;} packed;
-    // HY4_KV_PACK_CHECK=1 (benchmark): each packed page decoded on the CPU against its INT8 source; the error over the
-    // source's energy, latent and rope (0.0054 of what is left once the mean is taken).
-    struct PackError {double latent=0,latentAll=0,rope=0,ropeAll=0; uint64_t tokens=0;} packError;
-    const auto *checkFlag=std::getenv("HY4_KV_PACK_CHECK");
-    const bool packCheck=checkFlag && std::string_view(checkFlag)=="1";
-    const auto checkPack=[&pages,&packError,layout](const kv::PageCopy &copy) {
-        const auto code=[](const uint8_t *row,uint32_t ring,uint32_t j) {
-            const auto nibble=[&](uint32_t n){n%=ring; return uint32_t(row[n/2]>>(n%2*4)&15);};
-            const uint32_t state=(nibble(j)|nibble(j+1)<<4|nibble(j+2)<<8)&1023;
-            const uint16_t p=uint16_t(state*15029u+51326u);
-            return (int(int8_t(p))+int(int8_t(p>>8)))>>1;
-        };
-        for (uint32_t layer=0;layer<layout.attentionLayers;++layer) {
-            if (layout.windowed(layer)) continue;
-            const auto from=pages.layerSpans(copy.from,layer), to=pages.layerSpans(copy.to,layer);
-            for (uint32_t t=0;t<kv::kPageTokens;++t) {
-                const auto *k=reinterpret_cast<const int8_t *>(from[0].data())+t*HY4_KV_SLOT;
-                const auto *v=reinterpret_cast<const int8_t *>(from[2].data())+t*HY4_KV_SLOT;
-                const float ls=reinterpret_cast<const float *>(from[1].data())[t],rs=reinterpret_cast<const float *>(from[3].data())[t];
-                const auto *codes=reinterpret_cast<const uint8_t *>(to[0].data())+t*HY4_KV_SLOT;
-                const auto *scales=reinterpret_cast<const __fp16 *>(to[1].data())+2*t;
-                const auto *means=reinterpret_cast<const uint32_t *>(to[2].data())+t/16*72;
-                const auto *meanScales=reinterpret_cast<const __fp16 *>(to[3].data())+t/16*2;
-                float unit[2]; int shift[2],r[2];
-                for (int part=0;part<2;++part) {
-                    const float ratio=float(meanScales[part])/float(scales[part]);
-                    shift[part]=1+(ratio>15.8f)+(ratio>47.5f);
-                    unit[part]=float(scales[part])*float(1<<shift[part]);
-                    r[part]=int(std::lrint(ratio*8.0f));
-                }
-                for (uint32_t d=0;d<HY4_LATENT+HY4_ROPE_DIMS;++d) {
-                    const bool rope=d>=HY4_LATENT;
-                    const uint32_t in=(rope?d-HY4_LATENT:d)%128, m=in/32, i=in%4, n=in%32/4;
-                    const auto *row=codes+(rope?256:d/128*64);
-                    const double x=double(d<HY4_KV_SLOT?k[d]:v[d-HY4_KV_SLOT])*(rope?rs:ls);
-                    const int mean=int(means[d/32*4+d%4]>>(d%32/4*4)&15)-8;
-                    const double y=int8_t((8*code(row,rope?64:128,32*m+8*i+n)+mean*r[rope]+(4<<shift[rope]))>>(shift[rope]+3))*double(unit[rope]);
-                    (rope?packError.rope:packError.latent)+=(x-y)*(x-y);
-                    (rope?packError.ropeAll:packError.latentAll)+=x*x;
-                }
-                ++packError.tokens;
-            }
-        }
-    };
     if (layout.packedSlim) {
         static constexpr size_t most=64;
         auto moves=gpu.allocateBuffer(most*2*sizeof(SplashKvPage),metal::BufferStorage::Shared,"kv-pack-moves");
         const Hy4PackParams params{extent,uint32_t(extent*layout.bytesPerLayerPage()),layout.regions(kv::PageForm::Slim),0};
-        pages.setPacker([&gpu,&pages,&packed,moves,params,packCheck,checkPack,&packError](std::span<const kv::PageCopy> copies) {
+        pages.setPacker([&gpu,&pages,&packed,moves,params](std::span<const kv::PageCopy> copies) {
             for (size_t at=0;at<copies.size();at+=most) {
                 const auto part=copies.subspan(at,std::min(most,copies.size()-at));
                 pages.writeMoves(part,moves);
@@ -555,13 +459,6 @@ int serve(const Options &options) {
                 const auto time=gpu.submitCommandAsync(graph.command()).wait();
                 packed.pages+=part.size(); ++packed.commands;
                 packed.gpuSeconds+=time.gpuSeconds; packed.wallSeconds+=time.wallSeconds;
-            }
-            if (packCheck) {
-                for (const auto &copy:copies) checkPack(copy);
-                std::cerr<<"MEASURED kv pack check tokens "<<packError.tokens<<" latent "
-                         <<packError.latent/std::max(packError.latentAll,1e-30)<<" rope "
-                         <<packError.rope/std::max(packError.ropeAll,1e-30)<<" pages "<<packed.pages<<" gpu_ms "
-                         <<packed.gpuSeconds*1e3<<" wall_ms "<<packed.wallSeconds*1e3<<"\n";
             }
         });
         std::cerr<<"MEASURED packed slim pages: bytes full "<<layout.bytesPerModelPage()<<" slim "
@@ -606,13 +503,10 @@ int serve(const Options &options) {
         }
         tier=std::make_unique<KvPageTier>(pages,format,kvFile,readers);
     }
-    // Packed Slim pages: the first tokens of a chain keep their INT8 page (HY4_KV_HEAD_PAGES, benchmark; 32 tokens each).
-    const uint32_t headPages=!layout.packedSlim ? 0 : []{
-        const auto *e=std::getenv("HY4_KV_HEAD_PAGES");
-        return e && *e ? uint32_t(std::stoul(e)) : 4u;
-    }();
+    const uint32_t headPages=layout.packedSlim ? 4u : 0u;
     Cache cache(pool,tier.get(),budget,std::nullopt,
-        CacheWindowPolicy{layout.windowPages(),layout.slimmable(),kvWindowFloorPages(layout,0)+headPages,headPages});
+        CacheWindowPolicy{layout.windowPages(),layout.slimmable(),kvWindowFloorPages(layout,0)+headPages,headPages,
+                          layout.packedSlim});
     if (directory) {
         std::vector<PersistedKv> blocks;
         std::vector<PersistedState> points;
@@ -624,27 +518,20 @@ int serve(const Options &options) {
         kvFile->finishAdoption(); states->finishAdoption();
         std::cerr<<"MEASURED restored blocks states "<<adopted.blocks<<" "<<adopted.states<<"\n";
     }
-    ::hy4::RouteRecorder trace{};
-    std::unique_ptr<FILE,decltype(&std::fclose)> file(nullptr,std::fclose);
-    std::unique_ptr<FILE,decltype(&std::fclose)> byRow(nullptr,std::fclose);
-    if (auto path=std::getenv("HY4_ROUTE_FILE")) {
-        file.reset(std::fopen(path,"wbx"));
-        trace={file.get()};
-        if (!file || !trace.header(1,m.descriptor.layers-1,m.descriptor.experts))
-            throw std::runtime_error("cannot open new route trace");
-#ifdef HY4_BACKEND_BENCHMARK
-        byRow.reset(std::fopen((std::string(path)+".rows").c_str(),"wbx"));
-        if (!byRow) throw std::runtime_error("cannot open row trace");
-        trace.byRow=byRow.get();
-        store.captureRows();
-#endif
-    }
     const auto control=std::getenv("HY4_DRAFT");
     bool draft=control?std::string_view(control)=="1":options.verifyAll;
-    w::Runtime model(gpu,weights,target,store,pages,{options.lanes,eos,file?&trace:nullptr,draft,options.verifyAll,states,tailBytes,tile});
+    w::Runtime model(gpu,weights,target,store,pages,{options.lanes,eos,nullptr,draft,options.verifyAll,states,tailBytes,tile});
     // The expert budget is elastic. KV pages replace store chunks through
     // the original governor. Charge driver allocations once, by difference.
-    auto reportPlan=[&] {
+    // The first window trim needs somewhere to write its packed pages.
+    // Charge that extent before the expert pool takes the remaining room.
+    if (layout.packedSlim) static_cast<void>(pool.fillRunway(kv::PageForm::Slim));
+    auto growAndReport=[&](double now) {
+        const auto pressure=querySystemMemoryPressure().value_or(MemoryPressure::Normal);
+        governor.growToTargets(now,pressure);
+        (void)gpu.refreshMemoryStats();
+        if (store.fitGrowth(governor.snapshot().headroomBytes,uint64_t(extent)*layout.bytesPerModelPage()))
+            governor.growToTargets(now,pressure);
         const auto used=gpu.refreshMemoryStats();
         const uint64_t storage=store.state().currentBytes;
         const auto kvBytes=pages.actualAllocatedBytes();
@@ -658,7 +545,6 @@ int serve(const Options &options) {
                  <<" weights_including_draft "<<nonexpert<<" scratch "<<targetScratch
                  <<" context "<<options.context<<" kv_one_lane "<<laneBytes<<" kv "<<kvBytes
                  <<" other_metal "<<used.allocatedBytes-named<<" driver "<<driver
-                 <<" staging "<<stagingBytes
                  <<" token_history "<<target.tokenHistoryBytes()<<" tail "<<tailBytes
                  <<" lookup_charged "<<(requested?lookupBytes:0)<<" host "<<hostHeld
                  <<" store "<<storage<<" bank "<<bank<<" share_ppm "<<1000000*storage/bank
@@ -673,21 +559,8 @@ int serve(const Options &options) {
         target.onTokenHistoryHeld([&governor](int64_t bytes){governor.changeHostHeld(bytes);});
         governor.ledger().addPool(*history);
     }
-    // HY4_MEMORY_LOG=1 prints the ledger's claim decisions
-    // (the fork's decision log, never wired here); off by default.
-    if (const char *memoryLog=std::getenv("HY4_MEMORY_LOG"); memoryLog && std::string_view(memoryLog)=="1")
-        governor.ledger().setDecisionLog([](std::string_view line){
-            std::fprintf(stderr,"MEASURED %.*s\n",static_cast<int>(line.size()),line.data());});
     NativeLoopConfig loop;
     loop.engine.maxContext=options.context;
-    // A cached prompt resumes at the fork's KV-page granularity (Engine.hpp
-    // defaults: one 32-token page, no sub-tile steps), so a warmed request
-    // re-prefills at most one page plus its final token. HY4_REPLAY_TILE=1
-    // restores the earlier 512-token tile alignment for comparison.
-    if (const char *flag=std::getenv("HY4_REPLAY_TILE"); flag && std::string_view(flag)=="1") {
-        loop.engine.replayAlignment=policy.fixedStripSplits?policy.stripRows:tile;
-        loop.engine.replayTailAlignment=policy.stripRows;
-    }
     std::cerr<<"MEASURED replay alignment "<<loop.engine.replayAlignment<<" tail "<<loop.engine.replayTailAlignment<<"\n";
     loop.engine.vocabularySize=m.descriptor.vocabulary;
     loop.engine.decodeShare=options.share;
@@ -701,19 +574,17 @@ int serve(const Options &options) {
     std::cerr<<"MEASURED budget "<<limit<<" disk "<<quota<<"\n";
     // From here every pipeline created is one a pass waited for: logged "late pipeline: NAME" and counted.
     gpu.beginServing();
-    int status=splash::benchmark::run(loop.engine,cache,model,store,gpu,governor,m,reportPlan);
+    int status=splash::benchmark::run(loop.engine,cache,model,store,gpu,m,growAndReport);
     std::cerr<<"MEASURED late pipelines "<<gpu.pipelinesCreatedWhileServing()<<"\n";
     const auto memory=gpu.refreshMemoryStats();
     const auto charged=std::max(memory.allocatedBytes,memory.deviceCurrentAllocatedBytes)+hostHeld;
     const auto experts=store.state().currentBytes;
     const auto kvBytes=pages.actualAllocatedBytes();
-    const auto named=nonexpert+experts+kvBytes+stagingBytes;
+    const auto named=nonexpert+experts+kvBytes;
     if (named>charged) throw std::logic_error("memory accounting overlap");
     std::cerr<<"MEASURED consumers charged "<<charged<<" store "<<experts<<" kv "<<kvBytes
              <<" other "<<charged-named<<" metal "<<memory.allocatedBytes
              <<" device "<<memory.deviceCurrentAllocatedBytes<<"\n";
-    if (file && std::fclose(file.release())) throw std::runtime_error("cannot complete route trace");
-    if (byRow && std::fclose(byRow.release())) throw std::runtime_error("cannot complete row trace");
     return status;
 #else
     protocol::ProtocolLimits limits;
@@ -723,15 +594,7 @@ int serve(const Options &options) {
     NativeRuntime runtime(loop,cache,model,transport.outputSink(),limits);
     scope.reset();
     governor.ledger().close(claim);
-    governor.growToTargets(runtime.monotonicMilliseconds(),querySystemMemoryPressure().value_or(MemoryPressure::Normal));
-    reportPlan();
-    if (auto counts=std::getenv("HY4_PRIME"); counts && *counts) {
-        auto started=std::chrono::steady_clock::now();
-        store.prime(counts);
-        auto c=store.completed();
-        std::cerr<<"MEASURED priming bytes evictions seconds "<<c.read<<" "<<c.evictions<<" "
-                 <<std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count()<<"\n";
-    }
+    growAndReport(runtime.monotonicMilliseconds());
     runtime.serveStatus([&]{
         auto bytes=store.completed(),decode=store.decodeBytes();
         auto info=runtime.statusSnapshot();
@@ -751,9 +614,9 @@ int serve(const Options &options) {
            <<",\"expert_demand\":"<<bytes.demand<<",\"expert_hit\":"<<bytes.hit
            <<",\"expert_read\":"<<bytes.read<<",\"decode_demand\":"<<decode.demand
            <<",\"decode_hit\":"<<decode.hit<<",\"decode_read\":"<<decode.read
-           <<",\"expert_staged\":"<<bytes.staged<<",\"expert_retries\":"<<bytes.retries
-           <<",\"expert_speculative\":"<<bytes.speculative<<",\"expert_ready\":"<<bytes.ready
-           <<",\"expert_direct\":"<<bytes.direct
+           <<",\"expert_retries\":"<<bytes.retries
+           <<",\"expert_speculative\":"<<bytes.speculative<<",\"expert_used\":"<<bytes.used
+           <<",\"expert_ready\":"<<bytes.ready
            // Logging only: KV pages by form, to see whether pages behind the window are trimmed
            // to Slim before the expert store shrinks.
            <<",\"kv_bytes\":"<<pool.allocatedBytes()<<",\"kv_extent_pages\":"<<pool.extentPages()
@@ -777,6 +640,13 @@ int serve(const Options &options) {
              <<gpu.memoryStats().allocatedBytes<<" "<<store.state().currentBytes<<" "<<quota<<"\n";
     if (directory) directory->beginServing();
     gpu.beginServing();  // a pipeline created from here on is logged "late pipeline: NAME" and counted in status
+    // The expert store's empty places are filled while no request is there (ExpertStore::fill).
+    const auto wake=transport.controlNotifier();
+    transport.setControlHandler([&] {
+        if (runtime.idle()) store.fill(wake);
+        return true;
+    });
+    wake();
     runtime.announceReady({options.lanes,options.context,false,m.descriptor.vocabulary,{eos},limits.maxSimulationTokens+1});
     auto status=transport.run(runtime);
     std::cerr<<"MEASURED late pipelines "<<gpu.pipelinesCreatedWhileServing()<<"\n";  // serving total, as the benchmark path
@@ -792,21 +662,14 @@ int serve(const Options &options) {
         directory->close();
     } else if (directory) directory->engineFailed();
     auto c=store.counters();
-    std::cerr<<"MEASURED demand hit read staged "<<c.demand<<" "<<c.hit<<" "<<c.read<<" "<<c.staged<<"\n";
+    std::cerr<<"MEASURED demand hit read "<<c.demand<<" "<<c.hit<<" "<<c.read<<"\n";
     if (!runtime.engineHealthy()) std::cerr<<runtime.engineFailure()<<"\n";
-    if (file && std::fclose(file.release())) throw std::runtime_error("cannot complete route trace");
     return int(status);
 #endif
 }
 }
 int main(int argc,char **argv) {
     std::signal(SIGPIPE,SIG_IGN);
-    // Set the serving default before any engine threads start. Explicit
-    // choices, including 0 for the inherited policy, take precedence.
-    if (setenv("HY4_ROW_CHOOSER","2",0)) {
-        std::cerr<<"cannot initialize HY4_ROW_CHOOSER\n";
-        return 1;
-    }
     @autoreleasepool {
         try { return serve(Options(argc,argv)); }
         catch (const std::exception &e) { std::cerr<<e.what()<<"\n"; return 1; }

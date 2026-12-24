@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): dev/tests/engine/engine_sim_test.cpp at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+// Derived from Splash (Apache-2.0): dev/tests/engine/engine_sim_test.cpp at upstream commit d40c250f. Modified for the Hy4 engine.
 // Integration scenarios: the native loop and its engine on the fakes, at a
 // Mac's fitted timing profile and memory. CPU only; every input is fixed, so
 // a run repeats itself exactly.

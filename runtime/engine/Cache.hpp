@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): runtime/engine/Cache.hpp at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+// Derived from Splash (Apache-2.0): runtime/engine/Cache.hpp at upstream commit d40c250f. Modified for the Hy4 engine.
 #pragma once
 
 #include "AwakeClock.hpp"
@@ -288,9 +288,8 @@ struct CacheSpillPolicy final {
 // request's next row, which its windowed layers read, and the tail of each
 // state, the windowPages blocks that end at its block, which a request that
 // resumes there reads. Every other page gives up its windowed layers' K/V
-// (Cache::trimWindows) unless trim is off, which changes no byte a kernel
-// reads and only takes more memory: a run with it off computes what one
-// with it on does, to the bit.
+// (Cache::trimWindows) unless trim is off. A packed layout also recodes
+// the retained layers, so delaying a trim can change the next attention.
 struct CacheWindowPolicy final {
   uint32_t windowPages = 0;
   bool trim = true;
@@ -301,6 +300,7 @@ struct CacheWindowPolicy final {
   // Hy4: the pages at the head of every chain that stay Full: where a Slim page's K/V is coded again
   // (kv::Layout::packedSlim), the first tokens keep theirs, which every later row attends most.
   uint32_t headPages = 0;
+  bool packedSlim = false;
 };
 
 // Whether a request may start to spill now, or what holds it back: the KV
@@ -688,6 +688,7 @@ public:
   // (CacheWindowPolicy::floorPages) leaves for the Slim extents of the rest.
   // Returns the pages moved; none with trim off.
   uint32_t trimWindows(bool allocate = true, uint32_t taking = 0);
+  bool packsWindows() const { return window_ && window_->trim && window_->packedSlim; }
   // The request's pages of the index form, whose K/V only the SSD cache
   // holds.
   [[nodiscard]] uint32_t indexPages(uint64_t requestId) const;

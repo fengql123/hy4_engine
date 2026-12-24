@@ -1,4 +1,4 @@
-# Derived from Splash (Apache-2.0): server/supervision.py at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+# Derived from Splash (Apache-2.0): server/supervision.py at upstream commit d40c250f. Modified for the Hy4 engine.
 """Every threshold the server fails, stops or relaunches the engine by,
 derived from the engine's recovery budgets (protocol.WATCHDOG, which
 runtime/Watchdog.hpp owns), the restart policy, and the quarantine of

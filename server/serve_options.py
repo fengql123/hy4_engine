@@ -1,5 +1,5 @@
-# Derived from Splash (Apache-2.0): server/serve_options.py at upstream commit d40c250f. Modified for the Hy4 F4s engine.
-"""Options shared by the HTTP server and the native F4s runtime."""
+# Derived from Splash (Apache-2.0): server/serve_options.py at upstream commit d40c250f. Modified for the Hy4 engine.
+"""Options shared by the HTTP server and the native Hy4 runtime."""
 
 import argparse
 import copy
@@ -319,7 +319,7 @@ class EngineArgument:
     """How the server passes an option on to the engine's serve-native. The
     server leaves out an optional one at the option's default, which must
     equal the engine's own (native_arguments_test.cpp pins the KV and state
-    verification rows and activations)."""
+    verification rows)."""
 
     # The engine's flag, or the slot of its positional argument after
     # MODEL_DIRECTORY. An optional positional comes after every required
@@ -664,18 +664,6 @@ SERVE_OPTIONS = (
             "= exact routing; HY4_EXPERT_BIAS sets it too)",
         ),
         engine=EngineArgument("--expert-cache-bias"),
-    ),
-    ServeOption(
-        "--activations",
-        "requests",
-        dict(
-            choices=("auto", "bf16", "int8"),
-            default="auto",
-            help="Hy4 uses the validated floating-point activation path by default. "
-            "int8 enables experimental trunk and expert products on Apple family 10 "
-            "and later devices. Family 9 always uses floating-point activations.",
-        ),
-        engine=EngineArgument("--activations"),
     ),
     ServeOption(
         "--verify-rows",

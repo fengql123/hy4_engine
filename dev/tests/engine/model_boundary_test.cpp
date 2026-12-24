@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): dev/tests/engine/model_boundary_test.cpp at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+// Derived from Splash (Apache-2.0): dev/tests/engine/model_boundary_test.cpp at upstream commit d40c250f. Modified for the Hy4 engine.
 // The rules every command keeps (model::commandViolation), the attention
 // pairs a command's rows compute (model::attentionPairs), the work a model
 // reports by default (Model::prefillWork) and the tokens a mask's grammar

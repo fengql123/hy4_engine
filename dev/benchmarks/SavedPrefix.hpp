@@ -14,9 +14,6 @@
 #include <unistd.h>
 
 namespace splash::benchmark {
-// For comparison with the serial replay, only the restored prefix
-// determines which history windows are represented in the trace.
-inline std::optional<uint32_t> chooserHistory;
 class SavedPrefix {
   static constexpr uint32_t chunk = SPLASH_PREFILL_TOKEN_BUDGET;
   static_assert(chunk % kv::kPageTokens == 0);

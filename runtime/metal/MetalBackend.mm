@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): runtime/metal/MetalBackend.mm at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+// Derived from Splash (Apache-2.0): runtime/metal/MetalBackend.mm at upstream commit d40c250f. Modified for the Hy4 engine.
 #import "MetalBackend.hpp"
 #include "hy4/Activation.hpp"
 #include "AwakeClock.hpp"
@@ -207,8 +207,8 @@ NSUInteger addedBuffers(const EventStep &step) noexcept {
 
 // The command buffers a command of `dispatches` dispatches and these event
 // steps takes: one, and those its steps add, after the `earlier` buffers of
-// its first part (MetalBackend::submitCommandPartsAsync). Refuses the steps when
-// its submission cannot encode them.
+// the parts before it (MetalBackend::submitCommandPartsAsync). Refuses the
+// steps when its submission cannot encode them.
 NSUInteger checkEvents(std::span<const EventStep> events, size_t dispatches, NSUInteger earlier = 0) {
     size_t before = 0, joined = 0;
     NSUInteger buffers = earlier + 1;
@@ -320,19 +320,10 @@ NSString *checkedNSString(std::string_view value, std::string_view field) {
 id<MTLLibrary> compileSource(id<MTLDevice> device, std::string_view unit, std::string_view text) {
     auto options = [MTLCompileOptions new];
     options.languageVersion = MTLLanguageVersion4_0;
-    // the build's lane width (metal/abi/ExecutionGeometry.h) for every kernel that sizes by it.
-    options.preprocessorMacros = @{@"HY4_LANES" : @(HY4_LANES)};
     // Sushi metal.zig Library.loadSource and its offline MLX functions
     // both use safe math. In particular the ordered sums must stay ordered.
-    if (splash::hy4::p1Arithmetic()) options.mathMode = MTLMathModeSafe;
+    options.mathMode = MTLMathModeSafe;
     NSError *error = nil;
-    // Benchmark A/B of cold start: HY4_METAL_SALT prefixes a comment, so the system's compiled-shader cache
-    // misses as after a fresh build.
-    std::string salted;
-    if (const char *salt = std::getenv("HY4_METAL_SALT"); salt && *salt) {
-        salted = std::string("// salt ") + salt + "\n" + std::string(text);
-        text = salted;
-    }
     id<MTLLibrary> library = [device newLibraryWithSource:checkedNSString(text, unit)
                                                 options:options error:&error];
     if (!library) throw MetalBackendError(std::string(unit) + ": " + errorDescription(error));
@@ -349,8 +340,7 @@ id<MTLComputePipelineState> createPipeline(id<MTLDevice> device, id<MTLLibrary> 
         function = [source newFunctionWithName:key];
     } else {
         MTLFunctionConstantValues *values = [MTLFunctionConstantValues new];
-        const size_t boolean = name.starts_with("experts/") ? 3 :
-                               name.starts_with("trunk/") ? 4 : SIZE_MAX;
+        const size_t boolean = name.starts_with("experts/") ? 3 : SIZE_MAX;
         for (size_t i=0; i<constants.size(); ++i) {
             if (i==boolean) {
                 const bool bit = constants[i] != 0;
@@ -435,15 +425,9 @@ struct MetalAllocation {
     uint64_t declaredIn[2] = {};
 
     // Takes the buffer, which joins the residency set and the accounting.
-    void logSize(int direction) const noexcept {
-        static const bool enabled=std::getenv("HY4_MEMORY_AUDIT")!=nullptr;
-        if (enabled) std::fprintf(stderr,"MEASURED alloc8 %d %llu %llu %s\n", direction,
-            (unsigned long long)length,(unsigned long long)bytes,label?[label UTF8String]:"unnamed");
-    }
     void attach(id<MTLBuffer> allocated) {
         buffer = allocated;
         bytes = allocated.allocatedSize;
-        logSize(1);
         if (auto kept = residency.lock()) kept->add(buffer);
         raisePeak(accounting->peakAllocatedBytes,
                   accounting->allocatedBytes.fetch_add(
@@ -452,7 +436,6 @@ struct MetalAllocation {
     // Lets the buffer go: it leaves the residency set and the accounting.
     void detach() noexcept {
         if (!buffer) return;
-        logSize(-1);
         if (auto kept = residency.lock()) kept->remove(buffer);
         accounting->allocatedBytes.fetch_sub(bytes, std::memory_order_relaxed);
         buffer = nil;
@@ -732,6 +715,8 @@ struct HostSteps {
         std::optional<uint32_t> release;
         // The last buffer of an earlier step's beside dispatches, if any.
         __weak id<MTLCommandBuffer> besideBefore = nil;
+        // Runs without waiting for the GPU (HostStepGpu::Early).
+        bool early = false;
     };
     __strong id<MTLSharedEvent> readyEvent = nil;
     // The last buffer of beside dispatches handed on (the encoder's alone).
@@ -803,7 +788,7 @@ struct HostSteps {
             timing.pickupSeconds = std::max(0.0, step.pickup - before.GPUEndTime);
             timing.workSeconds = step.done - step.pickup;
             timing.returned = step.done;
-            timing.resumeSeconds = std::max(0.0, after.GPUStartTime - step.done);
+            timing.resumeSeconds = std::max(0.0, after.GPUStartTime - std::max(step.done, before.GPUEndTime));
             step.timed(timing);
         }
     }
@@ -919,7 +904,8 @@ private:
                 std::optional<double> returned;
                 // A halted command's step still waits for the work before
                 // it, which the event's value then follows.
-                const bool ready = before && reached(steps.readyEvent, step.ready, before) &&
+                const bool ready = before &&
+                                   (step.early ? !stopping_ : reached(steps.readyEvent, step.ready, before)) &&
                                    before.status != MTLCommandBufferStatusError &&
                                    besideBefore.status != MTLCommandBufferStatusError;
                 // The signal the step's spin waits for (HostSteps).
@@ -1005,7 +991,6 @@ struct CommandTicket::State {
     std::vector<id<MTLCommandBuffer>> leadingCommands;
     std::vector<id<MTLCommandBuffer>> heldCommands;
     std::shared_ptr<HostSteps> hostSteps;
-    std::vector<std::pair<size_t,EventStep::Mark>> marks;
     std::string error;
     // The failure was a command buffer's want of GPU memory.
     bool outOfMemory = false;
@@ -1033,11 +1018,6 @@ struct CommandTicket::State {
                 (hostSteps && !hostSteps->steps.empty() && hostSteps->steps.front().timed);
             if (countGaps) timing.gaps = std::make_shared<std::vector<CommandTiming::Gap>>();
             double last = gpuStart;
-            for (auto [i,mark]:marks) {
-                auto buffer=leadingCommands.at(i);
-                auto &total=mark==EventStep::Mark::KvAppend?timing.kvSeconds:timing.attentionSeconds;
-                total+=buffer.GPUEndTime-buffer.GPUStartTime;
-            }
             if (hostSteps) for (auto i:hostSteps->forecastIndices) {
                 auto buffer=leadingCommands.at(i);
                 timing.forecastSeconds+=buffer.GPUEndTime-buffer.GPUStartTime;
@@ -1399,8 +1379,6 @@ struct MetalBackend::Impl {
     bool dispatchProfiling = false;
     std::vector<DispatchTiming> dispatchProfile;
     uint64_t lastCommandBuffers = 0;
-    // BackendInstrumentation::submitPartsWhole.
-    bool wholeParts = false;
     // BackendInstrumentation::snapshotAfter: the pipeline a host step follows
     // the first dispatch of in the next command that holds one, the bindings
     // it copies, and its copies.
@@ -1605,17 +1583,12 @@ struct MetalBackend::Impl {
     // A pipeline created in `milliseconds`: once serving began, one a request
     // waited for, counted and logged once with its function constants.
     void noteCreated(std::string_view name, std::span<const uint32_t> constants, double milliseconds) {
-        static const bool trace = std::getenv("HY4_PIPELINE_TRACE") != nullptr;  // benchmark: every creation
         const bool late = serving.load(std::memory_order_relaxed);
-        if (!late && !trace) return;
+        if (!late) return;
         std::string values;
         for (const uint32_t value : constants)
             values += (values.empty() ? "(" : ",") + std::to_string(value);
         if (!values.empty()) values += ')';
-        if (trace)
-            std::fprintf(stderr, "MEASURED pipeline created %.*s%s %.3f ms%s\n", int(name.size()), name.data(),
-                         values.c_str(), milliseconds, late ? " late" : "");
-        if (!late) return;
         pipelinesWhileServing.fetch_add(1, std::memory_order_relaxed);
         // Its request waited for it: a warning where that is a wait to
         // notice, as a cold pipeline of every format's seconds were; a
@@ -1898,7 +1871,8 @@ struct MetalBackend::Impl {
         made.next = [queue commandBuffer];
         if (!made.next) failEncoding("unable to create Metal command buffer");
         steps->steps.push_back(
-            {ready, step.work, step.timed, step.then, command, made.next, 0.0, 0.0, released, steps->lastBeside});
+            {ready, step.work, step.timed, step.then, command, made.next, 0.0, 0.0, released, steps->lastBeside,
+             step.gpu == HostStepGpu::Early});
         if (made.beside) steps->lastBeside = made.beside;
         // `leading` holds the buffers handed on, nothing failing in between.
         leading.push_back(command);
@@ -2036,19 +2010,6 @@ struct MetalBackend::Impl {
         return spin;
     }
 
-    // Whether a command in two parts sends its first part ahead of its
-    // second's building (MetalBackend::submitCommandPartsAsync): always, but
-    // under BackendInstrumentation::submitPartsWhole, where the second part is
-    // encoded behind the first in the same buffer, so that nothing goes before
-    // the whole command is encoded.
-    bool firstPartAhead() const noexcept {
-#ifdef SPLASH_BACKEND_INSTRUMENTATION
-        return !wholeParts;
-#else
-        return true;
-#endif
-    }
-
     // What a command's event steps need before any of them is encoded: the
     // check of the GPU's spin with the first awake step, and the runner with
     // the first host step.
@@ -2063,42 +2024,41 @@ struct MetalBackend::Impl {
 
     // Encodes and commits prepared dispatches, which index `tables`, and the
     // event steps between them; the ticket retains `retained` until it is
-    // consumed. With `rest` they are a command's first part, in one buffer
-    // (MetalBackend::submitCommandPartsAsync): committed as its encoding ends, and
-    // the part `rest` then gives is prepared and encoded after it, into the
-    // same ticket.
+    // consumed. With `rest` they are a command's first part
+    // (MetalBackend::submitCommandPartsAsync): the parts `rest` then gives, up
+    // to an empty one, are prepared and encoded after it in turn, into the
+    // same ticket, while the GPU runs the buffers committed so far.
     CommandTicket commit(std::span<const PreparedDispatch> dispatches,
                          std::span<const PreparedTable> tables,
                          std::span<const EventStep> events,
                          std::vector<std::shared_ptr<MetalAllocation>> retained,
                          CommandCompletion completion,
-                         const std::function<Command()> &rest = {},
-                         EncodedCommand *defer = nullptr) {
+                         const std::function<Command()> &rest = {}) {
         // Before the submission: a runner that cannot start leaves nothing
         // held.
-        if (!defer) prepareSteps(events);
+        prepareSteps(events);
         auto ticketState = std::make_shared<CommandTicket::State>();
         ticketState->backend = asyncState;
         ticketState->completion = std::move(completion);
         ticketState->retainedAllocations = std::move(retained);
-        if (!defer) ticketState->sequence = asyncState->beginSubmission();
+        ticketState->sequence = asyncState->beginSubmission();
 
         auto failEncoding = [](std::string message) { throw MetalBackendError(std::move(message)); };
-        // Why a second part was not built (below), if it was not.
+        // Why a later part was not built (below), if one was not.
         std::exception_ptr unbuilt;
 
         auto wallStart = AwakeClock::now();
         // The buffers before the last commit as their encoding ends, or once
         // the host steps before them returned, so the GPU starts the
         // command's work while the rest is still encoded.
-        if (!defer) residency->use();
+        residency->use();
         // Metal may autorelease the command and its encoder, and the serving
         // loop's pool never drains, so their temporary ownership ends with
         // this submission. The command retains everything the GPU still
         // needs.
         @autoreleasepool {
             // The buffers before `command` handed on to be committed, each
-            // ended by an event signal or a host step, or a first part's.
+            // ended by an event signal or a host step.
             std::vector<id<MTLCommandBuffer>> leading;
             // Any failure while encoding, such as Metal creating no buffer or
             // encoder, marks the backend unhealthy. The buffers already
@@ -2120,13 +2080,15 @@ struct MetalBackend::Impl {
                     else
                         [buffer commit];
                 };
+                // The open encoder of `command`, which the next part goes on
+                // with.
+                id<MTLComputeCommandEncoder> encoder = nil;
                 // Encodes a part's dispatches, which index `tables`, and the
                 // event steps between them into `command` and the buffers the
-                // steps add, of which it leaves the last, its encoding ended.
+                // steps add, of which it leaves the last open.
                 const auto encode = [&](std::span<const PreparedDispatch> dispatches,
                                         std::span<const PreparedTable> tables,
                                         std::span<const EventStep> events) {
-                    id<MTLComputeCommandEncoder> encoder = nil;
                     // Encodes the event steps that follow the first `encoded`
                     // dispatches, after the join of a host step whose beside
                     // dispatches end there.
@@ -2259,8 +2221,6 @@ struct MetalBackend::Impl {
                                 [command encodeWaitForEvent:event value:step->value];
                                 continue;
                             }
-                            if (step->mark!=EventStep::Mark::None)
-                                ticketState->marks.emplace_back(leading.size(),step->mark);
                             [command encodeSignalEvent:event value:step->value];
                             // A buffer that fails may end without its signal; the
                             // work after it, waiting on an agent that waits on the
@@ -2286,6 +2246,7 @@ struct MetalBackend::Impl {
                     __unsafe_unretained id<MTLBuffer> buffers[kBufferArgumentEntries];
                     NSUInteger offsets[kBufferArgumentEntries];
                     EncoderResidency encoderResidency(encoderStamps, tables);
+                    if (encoder) encoderResidency.begin(encoder);
                     for (size_t index = 0; index < dispatches.size(); ++index) {
                         encodeSteps(index);
                         const PreparedDispatch &item = dispatches[index];
@@ -2345,83 +2306,41 @@ struct MetalBackend::Impl {
                         }
                     }
                     encodeSteps(dispatches.size());
-                    if (encoder) [encoder endEncoding];
                 };
                 encode(dispatches, tables, events);
                 size_t dispatchCount = dispatches.size();
-                if (rest) {
-                    // The first part goes: the GPU runs it while the second
-                    // is built, prepared and encoded. Its failure is the
-                    // command's, as that of any buffer handed on.
-                    const bool ahead = firstPartAhead();
-                    if (ahead) {
-                        leading.push_back(command);
-                        commitEncoded(command);
-                    }
-                    // A second part that cannot be built, or that is refused
-                    // as a command is before any of it is encoded, leaves the
-                    // command its first part: an empty buffer ends it, and
-                    // the submission throws the reason once that part ended
-                    // (below), in place of the completion's notice.
-                    Command second;
+                [[maybe_unused]] NSUInteger buffers = leading.size() + 1;
+                while (rest) {
+                    // A part that cannot be built, or that is refused as a
+                    // command is before any of it is encoded, ends the
+                    // command with the parts before it, and the submission
+                    // throws the reason once those ended (below), in place of
+                    // the completion's notice.
+                    Command part;
                     std::optional<PreparedCommand> prepared;
                     try {
-                        second = rest();
-                        [[maybe_unused]] const NSUInteger buffers =
-                            checkEvents(second.events, second.dispatches.size(), ahead ? 1 : 0);
-#ifdef SPLASH_BACKEND_INSTRUMENTATION
-                        lastCommandBuffers = buffers;
-#endif
-                        prepareSteps(second.events);
-                        prepared = prepare(second.dispatches, second.events);
+                        part = rest();
+                        if (part.dispatches.empty() && part.events.empty()) break;
+                        buffers = checkEvents(part.events, part.dispatches.size(), buffers - 1);
+                        prepareSteps(part.events);
+                        prepared = prepare(part.dispatches, part.events);
                     } catch (...) {
                         unbuilt = std::current_exception();
                         ticketState->completion = {};
+                        break;
                     }
-                    if (ahead) {
-                        command = [queue commandBuffer];
-                        if (!command) {
-                            failEncoding("unable to create Metal command buffer");
-                        }
-                    }
-                    if (prepared) {
-                        ticketState->retainedAllocations.insert(
-                            ticketState->retainedAllocations.end(),
-                            std::make_move_iterator(prepared->retainedAllocations.begin()),
-                            std::make_move_iterator(prepared->retainedAllocations.end()));
-                        encode(prepared->dispatches, prepared->tables, second.events);
-                        dispatchCount += second.dispatches.size();
-                    }
+                    ticketState->retainedAllocations.insert(
+                        ticketState->retainedAllocations.end(),
+                        std::make_move_iterator(prepared->retainedAllocations.begin()),
+                        std::make_move_iterator(prepared->retainedAllocations.end()));
+                    encode(prepared->dispatches, prepared->tables, part.events);
+                    dispatchCount += part.dispatches.size();
                 }
+                if (encoder) [encoder endEncoding];
+#ifdef SPLASH_BACKEND_INSTRUMENTATION
+                if (rest) lastCommandBuffers = buffers;
+#endif
                 ticketState->leadingCommands = leading;
-
-                // Only the single-lane target uses this path. Its first
-                // event is a host step, so every leading buffer is held
-                // in commit order. Even the runner stays idle until start.
-                if (defer) {
-                    *defer = [this,ticketState,command,dispatchCount](CommandCompletion notify) {
-                        if (ticketState->sequence) throw MetalBackendError("command already started");
-                        auto &steps=ticketState->hostSteps;
-                        residency->use();
-                        ticketState->wallStart=AwakeClock::now();
-                        ticketState->completion=std::move(notify);
-                        steps->sequence=ticketState->sequence=asyncState->beginSubmission();
-                        const auto completing=ticketState;
-                        [command addCompletedHandler:^(id<MTLCommandBuffer> completed) {
-                            completing->finishCommand(completed);
-                        }];
-                        for (auto &step : steps->steps) hostStepRunner->add(steps, step);
-                        asyncState->commitSubmission(ticketState->sequence,command,dispatchCount,
-                            [weak=std::weak_ptr(ticketState)](id<MTLCommandBuffer> completed) {
-                                if (auto live=weak.lock()) live->finishCommand(completed);
-                            },[&](id<MTLCommandBuffer> last) {
-                                steps->commitAfter(last,steps->steps.size());
-                                steps->stepReturned(0);
-                            });
-                        return CommandTicket(ticketState);
-                    };
-                    return {};
-                }
 
                 // Driver callbacks only complete the ticket. Device-wide memory
                 // telemetry is sampled on the host when consuming the result. The
@@ -2445,7 +2364,6 @@ struct MetalBackend::Impl {
                     reason += std::string(": ") + error.what();
                 } catch (...) {
                 }
-                if (defer) throw;
                 markUnhealthy(std::move(reason));
                 // The state holds the buffers handed on too: a host step's
                 // runner reaches the buffer before it only through that.
@@ -2459,8 +2377,8 @@ struct MetalBackend::Impl {
             }
         }
         CommandTicket ticket(std::move(ticketState));
-        // The first part runs alone: the ticket, let go, waits for it, and
-        // the submission throws why the second was not built.
+        // The parts built run alone: the ticket, let go, waits for them, and
+        // the submission throws why the next was not built.
         if (unbuilt) std::rethrow_exception(unbuilt);
         return ticket;
     }
@@ -2483,6 +2401,8 @@ struct MetalBackend::Impl {
             throw MetalBackendError("dispatch profiling does not replay external events");
         const PreparedCommand command = prepare(dispatches, events);
         CommandTiming total;
+        // The drafter's command is the one without host steps.
+        const char *plain = events.empty() ? "draft:" : "";
         const auto replay = [&](size_t index, const char *prefix) {
             const PreparedDispatch &item = command.dispatches.at(index);
             const CommandTiming timing =
@@ -2495,7 +2415,7 @@ struct MetalBackend::Impl {
         for (auto step = events.begin(); step != events.end(); ++step) {
             if (step->kind != Kind::Host || step->before < index)
                 throw MetalBackendError("unpaired held dispatches");
-            while (index < step->before) replay(index++, "");
+            while (index < step->before) replay(index++, plain);
             for (size_t i = 0; i < step->beside; ++i) {
                 const bool guess = i < step->besideSignal;
                 replay(index++, guess ? "forecast:" : "");
@@ -2525,8 +2445,13 @@ struct MetalBackend::Impl {
                 ++step;
             }
         }
-        while (index < command.dispatches.size()) replay(index++, "");
+        while (index < command.dispatches.size()) replay(index++, plain);
         total.busySeconds = total.gpuSeconds;
+        return completedTicket(total, std::move(completion));
+    }
+
+    // The ticket of a command that already ran, in `total`.
+    CommandTicket completedTicket(const CommandTiming &total, CommandCompletion completion) {
         auto ticketState = std::make_shared<CommandTicket::State>();
         ticketState->backend = asyncState;
         ticketState->sequence = asyncState->beginSubmission();
@@ -2547,7 +2472,6 @@ struct MetalBackend::Impl {
     // The event held buffers signal at their end, a value each (HeldBuffer::completedNow).
     __strong id<MTLSharedEvent> heldEvent = nil;
     uint64_t heldSerial = 0;
-    uint64_t bindingGeneration = 0;
     // Held buffers run on a queue of their own (made at the first one): a queue completes its buffers in the order it
     // took them, so on the command's queue a held buffer's end, and its signal, waited for the awake spin before it,
     // that is for the step's return. Its read of the beside dispatches' outputs waits for besideEvent, which the
@@ -2762,10 +2686,7 @@ MetalBackend::MetalBackend(double residencyKeepAliveSeconds,
 
         for (const auto &unit : units) {
             try {
-                if (std::string_view(unit.name).starts_with("hy4/") && splash::hy4::fullPrecision())
-                    impl_->addSource(unit.name, std::string(splash::hy4::p1Arithmetic()?
-                        "#define F4S_P1 1\n#define F4S_FULL_PRECISION 1\n":"#define F4S_FULL_PRECISION 1\n")+unit.text);
-                else impl_->addSource(unit.name, unit.text);
+                impl_->addSource(unit.name, unit.text);
             } catch (const MetalBackendError &error) {
                 if (std::string_view(unit.name) != "host_step.metal") throw;
                 std::fprintf(stderr, "Optional host spin unavailable: %s\n", error.what());
@@ -2894,7 +2815,6 @@ void MetalBackend::releaseMemory(const MetalBuffer &buffer) {
     if (commandInFlight())
         throw MetalBackendError(
             "Metal buffer memory is released while a command is in flight");
-    ++impl_->bindingGeneration;
     allocation.detach();
     impl_->sampleDeviceMemory();
 }
@@ -2904,7 +2824,6 @@ void MetalBackend::restoreMemory(const MetalBuffer &buffer) {
     MetalAllocation &allocation = impl_->baseAllocation(buffer);
     if (allocation.buffer)
         throw MetalBackendError("Metal buffer memory is not released");
-    ++impl_->bindingGeneration;
     allocation.attach(impl_->newBuffer(allocation.length, allocation.storage,
                                        allocation.label));
     impl_->sampleDeviceMemory();
@@ -2942,7 +2861,6 @@ void MetalBackend::setTableReach(const MetalBuffer &table, std::span<const Metal
             kept.push_back({offset + length, end - offset - length, reach.reached});
     }
     if (!weak->empty()) kept.push_back({offset, length, std::move(weak)});
-    ++impl_->bindingGeneration;
     allocation.reaches = std::move(kept);
 }
 
@@ -3014,43 +2932,28 @@ CommandTicket MetalBackend::submitCommandAsync(const Command &command,
                          std::move(completion));
 }
 
-uint64_t MetalBackend::bindingGeneration() const noexcept { return impl_->bindingGeneration; }
-
-EncodedCommand MetalBackend::encodeNext(const Command &command) {
-    checkOperation();
-    if (!impl_->hostStepRunner || command.events.empty() ||
-        command.events.front().kind!=EventStep::Kind::Host) return {};
-#ifdef SPLASH_BACKEND_INSTRUMENTATION
-    if (impl_->dispatchProfiling || !impl_->snapshotPipeline.empty()) return {};
-#endif
-    if (checkEvents(command.events,command.dispatches.size())>kMaximumCommandBuffers/2) return {};
-    auto prepared=impl_->prepare(command.dispatches,command.events);
-    EncodedCommand start;
-    (void)impl_->commit(prepared.dispatches, prepared.tables, command.events,
-                        std::move(prepared.retainedAllocations), {}, {}, &start);
-    return start;
-}
-
-CommandTicket MetalBackend::submitCommandPartsAsync(const Command &first, const std::function<Command()> &rest,
+CommandTicket MetalBackend::submitCommandPartsAsync(const std::function<Command()> &next,
                                                     CommandCompletion completion) {
     checkOperation();
-    if (!rest) throw MetalBackendError("a command in two parts needs its second");
-    if (!first.events.empty()) throw MetalBackendError("a command's first part has no event steps");
+    if (!next) throw MetalBackendError("a command in parts needs what gives them");
+    const Command first = next();
 #ifdef SPLASH_BACKEND_INSTRUMENTATION
-    // Profiled, the parts are one command: the first part's dispatches, then
-    // the second's.
+    // Profiled, each part is a command of its own.
     if (impl_->dispatchProfiling) {
-        const Command second = rest();
-        std::vector<ComputeDispatch> dispatches(first.dispatches.begin(), first.dispatches.end());
-        dispatches.insert(dispatches.end(), second.dispatches.begin(), second.dispatches.end());
-        std::vector<EventStep> events(second.events.begin(), second.events.end());
-        for (EventStep &step : events) step.before += first.dispatches.size();
-        return submitCommandAsync(Command{dispatches, events}, std::move(completion));
+        CommandTiming total;
+        for (Command part = first; !part.dispatches.empty(); part = next()) {
+            const CommandTiming timing = impl_->submitProfiled(part.dispatches, part.events, {}).wait();
+            total.gpuSeconds += timing.gpuSeconds;
+            total.wallSeconds += timing.wallSeconds;
+        }
+        total.busySeconds = total.gpuSeconds;
+        return impl_->completedTicket(total, std::move(completion));
     }
 #endif
-    Impl::PreparedCommand prepared = impl_->prepare(first.dispatches);
-    return impl_->commit(prepared.dispatches, prepared.tables, {}, std::move(prepared.retainedAllocations),
-                         std::move(completion), rest);
+    static_cast<void>(checkEvents(first.events, first.dispatches.size()));
+    Impl::PreparedCommand prepared = impl_->prepare(first.dispatches, first.events);
+    return impl_->commit(prepared.dispatches, prepared.tables, first.events, std::move(prepared.retainedAllocations),
+                         std::move(completion), next);
 }
 
 void MetalBackend::preparePipelines(
@@ -3059,21 +2962,15 @@ void MetalBackend::preparePipelines(
     static_cast<void>(impl_->prepare(dispatches));
 }
 
-void MetalBackend::installWeightPrograms(std::span<const ExpertProgram> layers, bool integerPrefill) {
+void MetalBackend::installWeightPrograms(std::span<const ExpertProgram> layers) {
     if (impl_->serving || impl_->libraries.contains("trunk/t_xprep"))
         throw MetalBackendError("weight programs must be installed once before serving");
-    auto policy=WeightPolicy::select(capabilities(),integerPrefill);
-    std::string trunk=weightSources::hy4cd_trunk;
-    if (policy.integerPrefill) {
-        trunk+=weightSources::hy4cd_x16_bytes;
-        impl_->addSource("x16_product",weightSources::hy4cd_x16_product,"trunk/");
-    }
-    impl_->addSource("trunk",trunk,"trunk/");
+    auto policy=WeightPolicy::select(capabilities());
+    impl_->addSource("trunk",weightSources::hy4cd_trunk,"trunk/");
     impl_->addSource("premix",weightSources::hy4cd_premix,"trunk/");
-    impl_->addSource("reference",weightSources::hy4cd_kernels,"ref/");
     constexpr std::string_view marker="#define HY4CD_CASES(X)";
     for (const auto &layer:layers) {
-        std::string source=policy.defines(layer.layer)+"#define F4S_HIDDEN "+
+        std::string source=policy.defines(layer.layer)+"#define HY4_EXPERT_HIDDEN "+
                            std::to_string(layer.hidden)+"\n"+weightSources::hy4cd_experts;
         auto pos=source.find(marker);
         if (pos==std::string::npos || source.find(marker,pos+1)!=std::string::npos ||
@@ -3183,10 +3080,6 @@ void BackendInstrumentation::setDispatchProfiling(MetalBackend &backend,
 std::vector<DispatchTiming>
 BackendInstrumentation::takeDispatchProfile(MetalBackend &backend) {
     return std::exchange(backend.impl_->dispatchProfile, {});
-}
-
-void BackendInstrumentation::submitPartsWhole(MetalBackend &backend, bool enabled) {
-    backend.impl_->wholeParts = enabled;
 }
 
 std::optional<bool> BackendInstrumentation::awakeHostStepsSpin(MetalBackend &backend) {

@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): dev/tests/engine/LoopFixture.hpp at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+// Derived from Splash (Apache-2.0): dev/tests/engine/LoopFixture.hpp at upstream commit d40c250f. Modified for the Hy4 engine.
 #pragma once
 
 // What the native loop tests of several areas share: the loop fixture, its

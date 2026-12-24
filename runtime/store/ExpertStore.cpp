@@ -1,39 +1,17 @@
 #include "store/ExpertStore.hpp"
-#include <cstdio>
-#include <fstream>
+#include <cstring>
 #include "AwakeClock.hpp"
 #include <numeric>
-#include <map>
 
 namespace splash::prefetch {
 using metal::BufferStorage;
 using metal::BufferReach;
 
-namespace {
-::hy4::ExpertCache::Policy cachePolicy() {
-    ::hy4::ExpertCache::Policy p;
-    // Ranking comparisons use identical growth geometry. The fixed-pool
-    // baseline requires an explicitly sized single allocation.
-    if (auto mode=std::getenv("HY4_CACHE_POLICY")) {
-        std::string_view choice=mode;
-        if (choice=="fixed") {
-            p.layout=::hy4::ExpertCache::Layout::Fixed;
-            p.fork=p.bytes=p.softHoles=false;
-        } else if (choice=="plain") p.fork=p.bytes=p.softHoles=false;
-        else if (choice=="byte") p.fork=p.softHoles=false;
-        else if (choice!="engc") throw std::invalid_argument("invalid HY4_CACHE_POLICY");
-    }
-    return p;
-}
-}
-StorePlan StorePlan::make(const format::Manifest &m,uint64_t cap,uint64_t maxBuffer,uint32_t places) {
+StorePlan StorePlan::make(const format::Manifest &m,uint64_t cap,uint64_t maxBuffer) {
     auto page=[](uint64_t n){return (n+16383)&~uint64_t(16383);};
     StorePlan p;
-    p.places=places;
-    if (auto flag=std::getenv("HY4_ALIGNED_MISS"); flag && std::string_view(flag)=="1")
-        p.slotBlock=Config::environment().block;
     auto slot=[&](const auto &r) {
-        auto n=Record{0,{},r.offset,r.size}.slotBytes(p.slotBlock);
+        auto n=Record{{},r.offset,r.size}.slotBytes();
         if (n>UINT32_MAX) throw std::invalid_argument("expert slot too large");
         return uint32_t(n);
     };
@@ -50,30 +28,8 @@ StorePlan StorePlan::make(const format::Manifest &m,uint64_t cap,uint64_t maxBuf
                       page(l.items.size()*sizeof(format::Pair))+page(l.records.size()*8);
         total+=bytes;
     }
-    if (!p.largest || !places || maxBuffer<p.floorBytes || cap<p.floorBytes)
+    if (!p.largest || maxBuffer<p.floorBytes || cap<p.floorBytes)
         throw std::invalid_argument("one complete layer must fit in the expert floor");
-    p.fixedBytes+=page(p.largest+32768ull)*places;
-    auto policy=cachePolicy();
-    if (policy.layout==::hy4::ExpertCache::Layout::Fixed) {
-        // Fixed pools must pin the largest simultaneous count for EACH
-        // class. A single layer's total is insufficient for this layout.
-        std::map<uint64_t,uint32_t> maximum;
-        for (const auto &entry:m.experts) {
-            std::map<uint64_t,uint32_t> counts;
-            for (const auto &r:entry.second.records) if (r) {
-                const auto size=(uint64_t(slot(r))+policy.unit-1)/policy.unit*policy.unit;
-                maximum[size]=std::max(maximum[size],++counts[size]);
-            }
-        }
-        uint64_t minimum=0;
-        for (auto [size,count]:maximum) minimum+=size*count;
-        const auto desired=std::min(page(total),cap&~uint64_t(16383));
-        if (desired<minimum || desired>maxBuffer)
-            throw std::invalid_argument("fixed layout requires the sum of per-size layer peaks in one Metal buffer");
-        p.floorBytes=p.capBytes=desired;
-        p.chunks.push_back(desired);
-        return p;
-    }
     p.chunks.push_back(p.floorBytes);
     p.capBytes=p.floorBytes;
     auto target=std::min(page(total),cap&~uint64_t(16383));
@@ -87,25 +43,13 @@ StorePlan StorePlan::make(const format::Manifest &m,uint64_t cap,uint64_t maxBuf
 }
 
 ExpertStore::ExpertStore(metal::MetalBackend &backend,model::SsdReaders &workers,
-                         const format::Manifest &m,StorePlan layout,Config cfg,bool keep)
+                         const format::Manifest &m,StorePlan layout,bool keep)
     :gpu(backend),readers(workers),file(m),plan(std::move(layout)),
-     pool(plan.sizes,m.descriptor.experts,plan.chunks,1,cachePolicy()),stream(plan.places,plan.largest,cfg),
+     pool(plan.sizes,m.descriptor.experts,plan.chunks),
      tables(m.descriptor.layers),trace(tables.size()),seen(m.descriptor.experts),retain(keep) {
     pending.reserve(seen.size());
-    adapt=AheadAdapt::fromEnvironment(uint32_t(tables.size()),uint32_t(seen.size())+1);
-    stream.setAdapt(adapt.get());
     scores.resize(seen.size());
-    margins.resize(seen.size());
-    frequent.resize(seen.size());
-    if (auto v=std::getenv("HY4_MARGIN")) marginFloor=std::stod(v);
-    if (auto v=std::getenv("HY4_AHEAD_BYTES")) budget=std::stoull(v);
-    if (auto v=std::getenv("HY4_HISTORY_FLOOR")) historyFloor=std::stod(v);
-    if (std::isnan(marginFloor) || !(historyFloor>0)) throw std::invalid_argument("forecast threshold");
     names.reserve(seen.size());
-    if (stallLog) {
-        predictedAt.assign(tables.size()*seen.size(),0);
-        evictedAt.assign(tables.size()*seen.size(),0);
-    }
     chunks.reserve(plan.chunks.size());
     auto upload=[&](const auto &v,const char *label){
         size_t bytes=v.size()*sizeof(v[0]);
@@ -123,16 +67,23 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend,model::SsdReaders &workers
         b.items=upload(l.items,"expert pairs");
         b.addresses=upload(std::vector<uint64_t>(desc.size()),"expert addresses");
     }
+    loadTable=upload(std::vector<uint64_t>(seen.size()),"expert load addresses");
     allocate();
     publish();
 }
 void ExpertStore::allocate() {
+    filled=0;
     chunks.push_back(gpu.allocateBuffer(plan.chunks.at(chunks.size()),BufferStorage::Shared,
                                         "expert records",BufferReach::Addressed));
 }
 void ExpertStore::publish() {
     for (auto &[i,l]:file.experts) gpu.setTableReach(tables[i].addresses,chunks);
+    gpu.setTableReach(loadTable,chunks);
     live=chunks.size();
+}
+uint64_t ExpertStore::slotAddress(uint32_t layer,uint32_t e) const {
+    const auto where=pool.address(pool.lookup(layer-1,e));
+    return chunks[where.chunk].gpuAddress()+where.offset+record(layer,e).lead();
 }
 uint64_t *ExpertStore::addresses(uint32_t layer) const {
     return static_cast<uint64_t *>(tables[layer].addresses.contents());
@@ -140,272 +91,178 @@ uint64_t *ExpertStore::addresses(uint32_t layer) const {
 void ExpertStore::evict(uint32_t block,uint32_t e) noexcept {
     addresses(block+1)[e]=0;
     ++counts.evictions;
-    if (stallLog) evictedAt[stallIndex(block+1,e)]=step;
 }
 Record ExpertStore::record(uint32_t layer,uint32_t e) const {
     auto &l=file.experts.at(layer);
     auto &r=l.records.at(e);
-    return {uint64_t(layer)*seen.size()+e,l.sources.at(r.file),r.offset,r.size};
+    return {l.source,r.offset,r.size};
 }
-// Bootstrap the ordinary cache from measured use counts. The recording
-// contains no prompt or token data. Leave a full layer of spare space
-// and use the same reads, slot admission and eviction hooks as prefill.
-void ExpertStore::prime(const std::filesystem::path &path) {
-    if (!retain || step) throw std::logic_error("expert priming requires a new cache");
-    std::ifstream in(path);
-    std::string tag;
-    uint32_t version,layers,width;
-    if (!(in>>tag>>version>>layers>>width) || tag!="F2COUNTS" || version!=1 ||
-        layers!=file.experts.size() || width!=file.descriptor.experts)
-        throw std::invalid_argument("incompatible F4s expert counts");
-    struct Choice {uint32_t layer,index,count,bytes;};
-    std::vector<Choice> order;
-    for (auto &[i,l]:file.experts) for (uint32_t j=0;j<width;++j) {
-        int64_t n;
-        if (!(in>>n) || n<0 || n>UINT32_MAX) throw std::invalid_argument("invalid F4s expert count");
-        if (n && l.records.at(j)) order.push_back({i,j,uint32_t(n),plan.sizes.at((i-1)*width+j)});
+void ExpertStore::fill(const std::function<void()> &wake) {
+    if (next || !retain || released()) return;
+    // An eighth of a layer's experts at a time, some 15 ms of reads: first that of every layer, then the next.
+    const uint32_t width=seen.size(),layers=tables.size()-1,part=(width+7)/8;
+    if (filled>=layers*8) return;
+    running=0;
+    haltAhead();
+    settle(true);
+    std::vector<Loading::Read> reads;
+    uint32_t layer{};
+    while (reads.empty() && filled<layers*8) {
+        layer=1+filled%layers;
+        const auto from=filled/layers*part;
+        ++filled;
+        for (uint32_t e=from;e<std::min(width,from+part);++e)
+            if (pool.placeFree(layer-1,e)!=Pool::none) reads.push_back(readInto(layer,e));
     }
-    if (in>>tag) throw std::invalid_argument("excess F4s expert counts");
-    std::stable_sort(order.begin(),order.end(),[](auto &x,auto &y){return x.count>y.count;});
-    std::vector<std::vector<uint32_t>> chosen(tables.size());
-    const auto capacity=state();
-    uint64_t available=capacity.currentBytes-capacity.floorBytes;
-    if (!available) return;
-    for (auto &c:order) if (c.bytes<=available) {
-        chosen[c.layer].push_back(c.index);
-        available-=c.bytes;
-    }
-    beginStep(false,true,1,true);
-    for (uint32_t i=1;i<chosen.size();++i) route(i,chosen[i]);
-    commit(0);
+    if (!reads.empty()) load(layer,std::move(reads),readers.readers(),1,wake);
 }
 
 void ExpertStore::beginStep(bool isDecode,bool boundary,uint32_t n,bool warming,uint32_t start) {
     if (next || !n || !start || start>=tables.size()) throw std::logic_error("unfinished or empty step");
-    const bool resumes=heldEnd && !isDecode && start==heldEnd;
-    if (!resumes) finishDirect(false);
-    if (heldEnd && !resumes) {
-        stopAhead();
-        stream.retire();
-        speculativeReads=false;
-    }
+    if (!heldEnd || isDecode || start!=heldEnd) haltAhead();
     heldEnd=0;
     if (ledger) { waits.clear(); hostSteps.clear(); }
-    remaining=budget;
-    forecastLayer=0;
     base=counters();
     ++step;
-    if (stallLog) {
-        stallPass={};
-        stallEvictions=counts.evictions;
-        stream.flyPeak=0;
-        stream.guessed=0;
-        stream.guessedBytes=0;
-    }
     next=first=start; decode=isDecode; newPrompt=boundary; rows=n; warmup=warming;
-    if ((!decode || boundary) && !resumes) {
-        stream.retire();
-        speculativeReads=false;
-    }
-    pool.beginStep(decode,boundary,n);
+    pool.beginStep(decode,n,start>1);
 }
 ExpertStore::~ExpertStore() {
-    if (direct) readers.stop(*direct);
-    stopAhead();
-    stream.setAdapt(nullptr);
-    if (adapt && std::getenv("HY4_LEDGER"))
-        std::fprintf(stderr,"MEASURED ahead adapt final %s ranks%s\n",adapt->summary().c_str(),adapt->ranks(8).c_str());
-    if (collect) for (uint32_t h=0;h<calibration.size();++h) {
-        for (uint32_t bin=0;bin<calibration[h].size();++bin) {
-            auto t=calibration[h][bin];
-            std::fprintf(stderr,"MEASURED forecast history %u bin %u count %llu hit %llu bytes %llu used %llu\n",
-                h,bin,(unsigned long long)t.count,(unsigned long long)t.hit,
-                (unsigned long long)t.bytes,(unsigned long long)t.used);
+    running=0;
+    haltAhead();
+    settle(true);
+}
+
+bool ExpertStore::Loading::ended(size_t read) const {
+    for (size_t i=0;i<parts;++i) if (!batch->ended(read*parts+i)) return false;
+    return true;
+}
+bool ExpertStore::Loading::failed(size_t read) const {
+    for (size_t i=0;i<parts;++i) if (batch->failed(read*parts+i)) return true;
+    return false;
+}
+void ExpertStore::Loading::await(size_t read) const {
+    for (size_t i=0;i<parts;++i) batch->await(read*parts+i);
+}
+void ExpertStore::haltAhead() {
+    if (!aheadLayer || loading.empty() || loading.back()->layer!=aheadLayer) return;
+    auto &a=*loading.back();
+    readers.halt(*a.batch);
+    for (size_t j=a.batch->taken();j<a.reads.size();++j) {
+        const auto e=a.reads[j].expert;
+        pool.discard(a.layer-1,e);
+        counts.read-=a.reads[j].bytes;
+        counts.speculative-=a.reads[j].bytes;
+        aheadMark[e]=0;
+    }
+    a.reads.resize(std::min(a.reads.size(),a.batch->taken()));
+}
+void ExpertStore::settle(Loading &a,size_t j) {
+    if (!a.open[j]) return;
+    a.open[j]=0;
+    const auto e=a.reads[j].expert;
+    if (a.failed(j)) {
+        pool.discard(a.layer-1,e);
+        return;
+    }
+    pool.landed(a.layer-1,e);
+    addresses(a.layer)[e]=slotAddress(a.layer,e);
+}
+void ExpertStore::settle(bool all) {
+    std::erase_if(loading,[&](const auto &a) {
+        if (a->layer==running) return false;
+        bool done=true;
+        for (size_t j=0;j<a->reads.size();++j) {
+            if (all) a->await(j);
+            if (a->ended(j)) settle(*a,j);
+            else done=false;
         }
-    }
+        return done;
+    });
 }
-
-void ExpertStore::accountForecast(uint32_t layer) {
-    for (auto e:names) {
-        // Bucket zero is a tie, the rest represent [2^(b-15),2^(b-14)).
-        auto m=margins[e];
-        unsigned bin=m>0?std::clamp(15+std::ilogb(m),1,15):0;
-        auto &t=calibration[frequent[e]][bin];
-        ++t.count;
-        t.hit+=seen[e];
-        auto n=file.experts.at(layer).records[e].size;
-        t.bytes+=n;
-        if (seen[e]) t.used+=n;
-    }
-    forecastLayer=0;
+bool ExpertStore::landed(uint32_t layer) const {
+    for (const auto &a:loading) if (a->layer==layer) for (size_t j=0;j<a->reads.size();++j)
+        if (a->open[j] && seen[a->reads[j].expert] && !a->ended(j)) return false;
+    return true;
 }
-
-void ExpertStore::startAhead() {
-    if (auto n=stream.reserved()) {
-        batch=readers.start(n,[this](size_t i){stream.fill(i);},readers.readers());
-        speculativeReads=true;
-    }
-}
-void ExpertStore::stopAhead() {
-    if (!batch) return;
-    readers.stop(*batch);
-    stream.landed();
-    batch.reset();
-}
-void ExpertStore::finishDirect(bool use) {
-    if (!direct) return;
-    if (use) readers.finish(*direct);
-    else readers.stop(*direct);
-    auto &l=file.experts.at(directLayer);
-    if (directMark.size()!=seen.size()) directMark.assign(seen.size(),0);
-    else std::ranges::fill(directMark,0);
-    markLayer=directLayer;
-    const size_t taken=direct->taken();
-    for (size_t j=0;j<directReads.size();++j) {
-        auto &d=directReads[j];
-        auto slot=pool.lookup(directLayer-1,d.expert);
-        if (slot==Pool::none) throw std::logic_error("read-ahead slot lost");
-        if (j<taken && direct->ended(j) && !direct->failed(j)) {
-            auto where=pool.address(slot);
-            addresses(directLayer)[d.expert]=chunks[where.chunk].gpuAddress()+where.offset+
-                l.records[d.expert].offset%plan.slotBlock;
-            directMark[d.expert]=1;
-        } else {
-            if (j>=taken) counts.read-=d.bytes;
-            pool.discard(directLayer-1,d.expert);
-            addresses(directLayer)[d.expert]=0;
+void ExpertStore::awaitRouted(uint32_t layer) {
+    for (const auto &a:loading) if (a->layer==layer) for (size_t j=0;j<a->reads.size();++j)
+        if (a->open[j] && seen[a->reads[j].expert]) {
+            a->await(j);
+            if (!a->failed(j)) continue;
+            settle(*a,j);
+            std::rethrow_exception(a->batch->failure());
         }
-    }
-    direct.reset();
-    directReads.clear();
+}
+ExpertStore::Loading::Read ExpertStore::readInto(uint32_t layer,uint32_t e) {
+    const auto where=pool.address(pool.lookup(layer-1,e));
+    auto &chunk=chunks.at(where.chunk);
+    auto request=record(layer,e);
+    const auto size=request.slotBytes();
+    if (where.offset+size>chunk.sizeBytes() || where.offset%Record::block) throw std::logic_error("invalid expert slot");
+    const auto bytes=std::min<uint64_t>(size,request.file->bytes()-(request.offset-request.lead()));
+    counts.read+=bytes;
+    return {e,std::move(request),{static_cast<uint8_t *>(chunk.contents())+where.offset,size},bytes};
+}
+std::shared_ptr<ExpertStore::Loading> ExpertStore::load(uint32_t layer,std::vector<Loading::Read> reads,unsigned atOnce,
+                                                        size_t parts,const std::function<void()> &landed) {
+    auto a=std::make_shared<Loading>();
+    a->layer=layer;
+    a->reads=std::move(reads);
+    a->open.assign(a->reads.size(),1);
+    a->parts=parts;
+    // The task owns the list alone: the batch holds the task, and the list must not hold the batch in turn.
+    a->batch=readers.start(a->reads.size()*parts,[reads=a->reads,parts](size_t task) {
+        const auto &r=reads[task/parts];
+        const size_t part=(r.bytes/parts+Record::block-1)/Record::block*Record::block,from=task%parts*part;
+        r.request.file->readFile(r.request.offset-r.request.lead()+from,r.out.subspan(from,std::min(part,r.bytes-from)));
+        r.request.file->checkUnchanged();
+    },atOnce,landed?[landed](const auto &) {landed();}:std::function<void(const model::SsdReaders::Batch &)>{});
+    loading.push_back(a);
+    return a;
 }
 
-void ExpertStore::readBlockAhead(uint32_t layer) {
-    if (decode || layer!=next || layer>=tables.size()) return;
-    finishDirect(true);
+void ExpertStore::readAhead(uint32_t layer,std::span<const uint32_t> ids,std::span<const float> weights) {
+    if (!retain || layer!=next || layer>=tables.size()) return;
+    settle(false);
     const auto &records=file.experts.at(layer).records;
-    // Free store space first: each such read lands in its own slot, so no
-    // staging place bounds how much of the next layer is read ahead.
-    if (directAhead && retain) {
-        for (uint32_t e=0;e<records.size();++e) {
-            if (!records[e] || pool.lookup(layer-1,e)!=Pool::none) continue;
-            auto slot=pool.placeAhead(layer-1,e);
-            // a full store gives up the prompt entries the
-            // recycler would evict next (ExpertCache::placeAheadEvict).
-            if (slot==Pool::none && directEvict)
-                slot=pool.placeAheadEvict(layer-1,e,[this](uint32_t b,uint32_t x) noexcept {evict(b,x);});
-            if (slot==Pool::none) continue;
-            auto where=pool.address(slot);
-            auto &chunk=chunks.at(where.chunk);
-            auto request=record(layer,e);
-            auto size=request.slotBytes(plan.slotBlock);
-            if (where.offset+size>chunk.sizeBytes() || where.offset%plan.slotBlock)
-                throw std::logic_error("invalid read-ahead slot");
-            auto base=request.offset-request.lead(plan.slotBlock);
-            auto bytes=std::min<uint64_t>(size,request.file->bytes()-base);
-            directReads.push_back({e,request,{static_cast<uint8_t *>(chunk.contents())+where.offset,size},bytes});
-            counts.read+=bytes;
-        }
-        if (!directReads.empty()) {
-            directLayer=layer;
-            direct=readers.start(directReads.size(),[this](size_t j){
-                auto &d=directReads[j];
-                d.request.file->readFile(d.request.offset-d.request.lead(plan.slotBlock),d.out.first(d.bytes));
-                d.request.file->checkUnchanged();
-            },readers.readers());
-        }
-    }
-    for (uint32_t e=0;e<records.size() && stream.reserved()<plan.places;++e)
-        if (records[e] && pool.lookup(layer-1,e)==Pool::none)
-            stream.reserve(record(layer,e),layer);
-    startAhead();
-}
-
-void ExpertStore::predict(uint32_t layer,std::span<const uint32_t> ids,std::span<const float> weights,
-                          std::span<const float> logits,std::span<const float> bias,bool sure) {
-    if (layer!=next+uint32_t(sure) || layer>=tables.size() || ids.size()!=weights.size())
-        throw std::logic_error("invalid next-layer forecast");
-    const auto &records=file.experts.at(layer).records;
+    const auto absentHere=[&](uint32_t e) {return e<records.size() && records[e] && pool.lookup(layer-1,e)==Pool::none;};
     names.clear();
-    std::ranges::fill(scores,-1.f);
-    const bool specialize=decode && marginFloor>=0;
-    const bool measure=decode && (specialize || collect);
-    const auto guessRows=logits.size()/seen.size();
-    if (!guessRows || guessRows>rows || (decode && guessRows!=rows))
-        throw std::logic_error("invalid forecast window");
-    const auto picks=ids.size()/guessRows;
-    if (!picks || ids.size()!=picks*guessRows || logits.size()!=seen.size()*guessRows || bias.size()!=seen.size())
-        throw std::logic_error("invalid forecast shape");
-    auto gate=[&](size_t j) {
-        auto e=ids[j];
-        if (e>=bias.size()) return -INFINITY;
-        return 1.f/(1.f+std::exp(-logits[(j/picks)*seen.size()+e]))+bias[e];
-    };
-    float cut=0;
-    for (size_t j=0;j<ids.size();++j) {
-        if (measure && j%picks==0) cut=gate(j+picks-1);
-        auto e=ids[j];
-        if (e>=seen.size() || !records[e] || pool.lookup(layer-1,e)!=Pool::none) continue;
-        if (scores[e]<0) {
-            scores[e]=0;
-            if (measure) {
-                margins[e]=0;
-                frequent[e]=pool.affinity(layer-1,e)>=historyFloor;
-            }
-            names.push_back(e);
+    aheadLayer=layer;
+    aheadMark.assign(seen.size(),0);
+    if (ids.empty()) {
+        for (uint32_t e=0;e<records.size();++e) if (absentHere(e)) names.push_back(e);
+    } else {
+        // In a prompt the second pick names an expert: of those with one, seven in eight are not routed.
+        const uint8_t least=decode?1:2;
+        for (size_t j=0;j<ids.size();++j) if (absentHere(ids[j])) {
+            const auto e=ids[j];
+            auto &picks=aheadMark[e];
+            if (!picks) scores[e]=0;
+            scores[e]+=weights[j];
+            if (picks<least && ++picks==least) names.push_back(e);
         }
-        scores[e]+=weights[j];
-        if (measure && std::isfinite(cut))
-            margins[e]=std::max(margins[e],gate(j)-cut);
+        std::ranges::stable_sort(names,std::greater{},[&](uint32_t e) {return scores[e];});
+        std::ranges::fill(aheadMark,0);
     }
-    if (decode && collect) forecastLayer=layer;
-    if (specialize) for (auto e:names) scores[e]=margins[e];
-    // Collapse repeated routes before any reader sees them.
-    std::stable_sort(names.begin(),names.end(),[&](auto l,auto r){return scores[l]>scores[r];});
-    if (stallLog && decode) for (auto e:names) predictedAt[stallIndex(layer,e)]=step;
-    uint32_t rank=0;
+    std::vector<Loading::Read> reads;
     for (auto e:names) {
-        if (specialize && !frequent[e] && margins[e]<marginFloor) continue;
-        // HY4_AHEAD_ADAPT: the rank-th best non-resident proposal is read only while its learned used
-        // share is at or above the measured break-even (or it is unlabelled, or due for exploration).
-        const uint32_t ranked=decode && adapt ? ++rank : 0;
-        if (ranked && !adapt->read(layer,ranked)) continue;
-        if (decode && budget!=UINT64_MAX) {
-            // Reserve the worst-case transfer, including block padding.
-            const uint64_t size=uint64_t(records[e].size)+32768;
-            if (size>remaining) continue;
-            remaining-=size;
-        }
-        pool.guess(layer-1,e);
-        if (decode && stream.streamed()) {
-            stream.guess(record(layer,e),layer,scores[e],sure,ranked,layer);
-            speculativeReads=true;
-        } else if (stream.reserved()<plan.places) stream.reserve(record(layer,e),layer);
+        if (pool.placeAhead(layer-1,e,[this](uint32_t b,uint32_t x) noexcept {evict(b,x);})==Pool::none) continue;
+        reads.push_back(readInto(layer,e));
+        counts.speculative+=reads.back().bytes;
+        aheadMark[e]=1;
     }
-    startAhead();
+    // In a reply seven eighths of the readers stay free for what the running layer misses.
+    if (!reads.empty()) load(layer,std::move(reads),decode?std::max(1u,readers.readers()/8):readers.readers());
 }
 
-void ExpertStore::guess(uint32_t layer,std::span<const uint32_t> ids,uint32_t depth,bool sure) {
-    if (!next || !decode || layer<next) return;
-    auto &l=file.experts.at(layer);
-    float score=float(ids.size());
-    for (auto e:ids) {
-        if (e<seen.size() && l.records[e] && pool.lookup(layer-1,e)==Pool::none) {
-            if (stallLog) predictedAt[stallIndex(layer,e)]=step;
-            pool.guess(layer-1,e);
-            stream.guess(record(layer,e),depth,score,sure);
-            speculativeReads=true;
-        }
-        --score;
-    }
-}
-void ExpertStore::route(uint32_t layer,std::span<const uint32_t> ids,
-                        const std::function<void()> &runAhead) {
+void ExpertStore::admit(uint32_t layer,std::span<const uint32_t> ids) {
     if (!next || layer!=next) throw std::logic_error("out of order expert step");
-    finishDirect(true);
+    running=0;
+    haltAhead();
+    settle(false);
     auto &l=file.experts.at(layer);
     auto &pins=trace.at(layer);
-    if (decode && !rowTrace.empty()) rowTrace.at(layer).assign(ids.begin(),ids.end());
     if (countWork) {
         uint64_t columns=0;
         for (auto e:ids) if (e<l.records.size()) columns+=l.records[e].width;
@@ -413,133 +270,90 @@ void ExpertStore::route(uint32_t layer,std::span<const uint32_t> ids,
     }
     pins.clear();
     std::fill(seen.begin(),seen.end(),0);
-    for (uint32_t e:ids) if (e<seen.size() && l.records[e] && !seen[e]) {
-        seen[e]=1;
-        pins.push_back(e);
-    }
-    if (forecastLayer==layer) accountForecast(layer);
+    for (uint32_t e:ids) if (e<seen.size() && l.records[e] && !seen[e]++) pins.push_back(e);
     auto invalidate=[this](uint32_t b,uint32_t e) noexcept {evict(b,e);};
     auto missing=[](auto x){return x.slot==Pool::none;};
-    pool.beginLayer(layer-1,pins);
-    auto load=pool.admit(invalidate);
-    if (std::ranges::any_of(load,missing)) {
+    pool.beginLayer(layer-1,pins,seen);
+    auto placed=pool.admit(invalidate);
+    if (std::ranges::any_of(placed,missing)) {
         ++counts.retries;
-        load=pool.retryCold(invalidate);
-        if (std::ranges::any_of(load,missing)) throw std::runtime_error("insufficient cold expert floor");
+        settle(true); // the retry gives every slot away
+        placed=pool.retryCold(invalidate);
+        if (std::ranges::any_of(placed,missing)) throw std::runtime_error("insufficient cold expert floor");
     }
     pending.clear();
-    for (auto x:load) {
-        counts.demand+=l.records[x.expert].size;
-        // A slot read ahead for this layer was read, not hit.
-        const bool ahead=markLayer==layer && directMark[x.expert];
-        if (x.hit && !ahead) counts.hit+=l.records[x.expert].size;
-        else if (!x.hit) pending.push_back(x.expert);
+    size_t late=0;
+    for (auto x:placed) {
+        const auto bytes=l.records[x.expert].size;
+        counts.demand+=bytes;
+        if (!x.hit) pending.push_back(x.expert);
+        else if (aheadLayer!=layer || !aheadMark[x.expert]) counts.hit+=bytes;
+        else {
+            counts.used+=bytes;
+            if (addresses(layer)[x.expert]) {counts.ready+=bytes; ++counts.inTime;}
+            else ++late;
+        }
     }
-    if (markLayer==layer) markLayer=0;
-    stopAhead();
-    // A resident route needs no reader rendezvous. Still age any outstanding
-    // prefetches, including guesses left over from the previous decode step.
-    if (pending.empty()) {
-        if (speculativeReads) stream.finishLayer(layer);
-        ++next;
-        return;
-    }
+    if (aheadLayer==layer) aheadLayer=0;
     std::sort(pending.begin(),pending.end(),[&](auto a,auto b){
         auto &x=l.records[a], &y=l.records[b];
-        return std::tie(x.file,x.offset)<std::tie(y.file,y.offset);
+        return x.offset<y.offset;
     });
     counts.misses+=pending.size();
-    if (speculativeReads || runAhead) stream.pause(true);
-    auto now=[] {return awakeMilliseconds()/1000;};
-    struct Worker {double begin{},end{},copy{};};
-    std::vector<Worker> timers(ledger?pending.size():0);
-    const bool tally=stallLog && decode && !warmup;
-    std::vector<ReadStream::Found> found(tally?pending.size():0);
-    const auto begin=ledger?now():0;
-    try {
-        auto fill=[&](size_t j){
-            uint32_t e=pending[j];
-            auto where=pool.address(pool.lookup(layer-1,e));
-            auto &chunk=chunks.at(where.chunk);
-            auto request=record(layer,e);
-            auto size=request.slotBytes(plan.slotBlock);
-            if (where.offset+size>chunk.sizeBytes() || where.offset%plan.slotBlock)
-                throw std::logic_error("invalid cache slot");
-            std::span<uint8_t> out(static_cast<uint8_t *>(chunk.contents())+where.offset,size);
-            if (ledger) timers[j].begin=now();
-            if (decode || speculativeReads || plan.slotBlock>1)
-                stream.take(request,out,ledger?&timers[j].copy:nullptr,!decode,plan.slotBlock,
-                            tally?&found[j]:nullptr);
-            else {
-                request.file->readFile(request.offset,out);
-                request.file->checkUnchanged();
-            }
-            if (ledger) timers[j].end=now();
-        };
-        if (tally) {
-            ++stallPass.layers;
-            stallPass.widest=std::max<uint64_t>(stallPass.widest,pending.size());
-            if (runAhead && pending.size()<pins.size()) ++stallPass.split;
-        }
-        if (runAhead && pending.size()<pins.size()) {
-            auto demand=readers.start(pending.size(),fill,readers.readers());
-            try {runAhead();}
-            catch (...) {readers.finish(*demand); throw;}
-            readers.finish(*demand);
-            if (auto error=demand->failure()) std::rethrow_exception(error);
-        } else readers.run(pending.size(),fill);
-        if (tally) for (size_t j=0;j<pending.size();++j) {
-            const auto &f=found[j];
-            ++stallPass.miss;
-            ++stallPass.kind[f.kind];
-            stallPass.age+=f.age;
-            if (f.kind==3) stallPass.lead+=f.lead;
-            if (f.kind==2) stallPass.lateAge+=f.age;
-            const auto at=stallIndex(layer,pending[j]);
-            if (!f.kind && predictedAt[at]==step) ++stallPass.dropped;
-            if (evictedAt[at] && step-evictedAt[at]<=3) ++stallPass.recent;
-        }
-        if (ledger) {
-            Miss wait{begin,now()};
-            wait.layer=layer;
-            for (auto x:timers) {
-                wait.worker+=x.end-x.begin;
-                wait.copies+=x.copy;
-                // Count only the final worker's copy on the critical path.
-                if (x.end>wait.copyEnd) {
-                    wait.copyStart=x.end-x.copy;
-                    wait.copyEnd=x.end;
-                }
-            }
-            waits.push_back(wait);
-        }
-    } catch (...) {
-        if (speculativeReads || runAhead) stream.pause(false);
-        for (auto e:pending) {
-            pool.discard(layer-1,e);
-            addresses(layer)[e]=0;
-        }
-        throw;
-    }
-    if ((speculativeReads && stream.early()) || (!speculativeReads && runAhead)) stream.pause(false);
-    for (auto e:pending) {
-        auto where=pool.address(pool.lookup(layer-1,e));
-        addresses(layer)[e]=chunks[where.chunk].gpuAddress()+where.offset+l.records[e].offset%plan.slotBlock;
-        if (!decode && !speculativeReads && plan.slotBlock==1) counts.read+=l.records[e].size;
-    }
-    if (speculativeReads) {
-        stream.finishLayer(layer);
-        if (!stream.early()) stream.pause(false);
+    counts.late+=late;
+    absent=pending.size()+late;
+}
+void ExpertStore::begin(uint32_t layer,std::span<const uint32_t> ids) {
+    if (awaited) throw std::logic_error("a layer load is unfinished");
+    admit(layer,ids);
+    if (!pending.empty()) {
+        std::vector<Loading::Read> reads;
+        for (auto e:pending) reads.push_back(readInto(layer,e));
+        // One read keeps the drive half busy: a lone record is read as two.
+        const size_t parts=absent==1?2:1;
+        awaited=load(layer,std::move(reads),readers.readers(),parts);
     }
     ++next;
+}
+void ExpertStore::end(uint32_t layer) {
+    if (layer+1!=next) throw std::logic_error("no layer load to end");
+    const auto own=std::exchange(awaited,nullptr);
+    if (!absent) return;
+    const double from=ledger?awakeMilliseconds()/1000:0;
+    if (own) readers.finish(*own->batch);
+    awaitRouted(layer);
+    if (ledger) waits.push_back({from,awakeMilliseconds()/1000,layer});
+}
+void ExpertStore::routeBegin(uint32_t layer,std::span<const uint32_t> ids) {
+    begin(layer,ids);
+    running=layer;
+}
+void ExpertStore::routeEnd(uint32_t layer) {
+    end(layer);
+    for (auto e:trace[layer]) static_cast<uint64_t *>(loadTable.contents())[e]=slotAddress(layer,e);
+}
+void ExpertStore::route(uint32_t layer,std::span<const uint32_t> ids,const std::function<void()> &beside,
+                        const std::function<void()> &meanwhile) {
+    begin(layer,ids);
+    try {
+        if (beside && absent && absent<trace[layer].size()) beside();
+        if (meanwhile && absent && !landed(layer)) meanwhile();
+    } catch (...) {
+        if (const auto own=std::exchange(awaited,nullptr)) readers.finish(*own->batch);
+        throw;
+    }
+    end(layer);
+    running=0;
+    settle(false);
+    // The GPU reads the table from here on.
+    running=layer;
 }
 void ExpertStore::commit(uint32_t tokens,::hy4::RouteRecorder *recorder,uint32_t end) {
     if (!end) end=tables.size();
     if (next!=end || end>tables.size()) throw std::logic_error("incomplete route trace");
+    running=0;
+    settle(false);
     for (uint32_t i=first;i<next;++i) {
-        if (recorder && recorder->byRow && decode &&
-            !recorder->recordRows(step,i,rows,rowTrace.at(i)))
-            throw std::runtime_error("row route recorder write");
         if (recorder && !recorder->layer(step,i,newPrompt,decode,rows,tokens,warmup,trace[i]))
             throw std::runtime_error("route recorder write");
         if (!retain) for (auto e:trace[i]) {
@@ -548,50 +362,16 @@ void ExpertStore::commit(uint32_t tokens,::hy4::RouteRecorder *recorder,uint32_t
         }
     }
     published=counters();
-    if (stallLog && decode && !warmup) {
-        const auto &t=stallPass;
-        const auto mean=[](double sum,uint64_t n){return n?1000*sum/double(n):0.;};
-        std::fprintf(stderr,"MEASURED stall pass step %llu rows %u misses %llu intime %llu late %llu queued %llu none %llu "
-            "none_forecast %llu recent3 %llu evictions %llu layers_miss %llu layers_split %llu widest %llu "
-            "lead_ms %.3f late_age_ms %.3f guesses %llu guess_mb %.3f fly_peak_mb %.3f\n",
-            (unsigned long long)step,rows,(unsigned long long)t.miss,(unsigned long long)t.kind[3],
-            (unsigned long long)t.kind[2],(unsigned long long)t.kind[1],(unsigned long long)t.kind[0],
-            (unsigned long long)t.dropped,(unsigned long long)t.recent,
-            (unsigned long long)(counts.evictions-stallEvictions),(unsigned long long)t.layers,
-            (unsigned long long)t.split,(unsigned long long)t.widest,mean(t.lead,t.kind[3]),mean(t.lateAge,t.kind[2]),
-            (unsigned long long)stream.guessed.load(),stream.guessedBytes.load()/1e6,stream.flyPeak.load()/1e6);
-    }
     if (decode && !warmup) {
         decoded.demand+=published.demand-base.demand;
         decoded.hit+=published.hit-base.hit;
         decoded.read+=published.read-base.read;
-        decoded.staged+=published.staged-base.staged;
     }
     if (!decode && end<tables.size()) heldEnd=end;
-    // HY4_PROMPT_NEXT_GUARD (default on) orders decode misses' victims
-    // from the held prompt's last layer backwards (ExpertCache::promptAt).
-    if (!decode && promptGuard) pool.promptAt(end<tables.size() && end>=1 ? end-1 : ~uint32_t{0});
     next=0;
     first=1;
 }
-void ExpertStore::aheadPass(double stallMs) {
-    if (!adapt) return;
-    const auto c=counters();
-    adapt->endPass(stallMs,c.misses,c.speculative,c.demand-c.hit);
-    static const bool log=std::getenv("HY4_LEDGER")!=nullptr;
-    if (log && adapt->passes()%64==0)
-        std::fprintf(stderr,"MEASURED ahead adapt %s ranks%s\n",adapt->summary().c_str(),adapt->ranks(8).c_str());
-}
-StoreCounters ExpertStore::counters() const {
-    auto result=counts;
-    result.read+=stream.issued.load();
-    result.staged=stream.staged.load();
-    result.speculative=stream.speculative.load();
-    result.ready=stream.ready.load();
-    result.used=stream.used.load();
-    result.direct=stream.direct.load();
-    return result;
-}
+StoreCounters ExpertStore::counters() const {return counts;}
 model::PoolState ExpertStore::state() const {
     size_t n=live.load();
     model::PoolState result;
@@ -607,7 +387,9 @@ model::PoolState ExpertStore::state() const {
 }
 uint64_t ExpertStore::release(uint64_t bytes) {
     if (next) throw std::logic_error("shrink during a step");
-    finishDirect(false);
+    running=0;
+    haltAhead();
+    settle(true);
     uint64_t freed=0;
     while (freed<bytes && pool.nextRelease()) {
         freed+=pool.shrink([this](auto b,auto e) noexcept {evict(b,e);});
@@ -627,10 +409,10 @@ metal::AllocationResult ExpertStore::grow(const metal::AllocationAdmission &admi
 }
 void ExpertStore::release() {
     if (next) throw std::logic_error("idle release during command");
-    finishDirect(false);
-    stopAhead();
+    running=0;
+    haltAhead();
+    settle(true);
     heldEnd=0;
-    stream.retire();
     pool.reset();
     for (auto &[i,l]:file.experts) std::fill_n(addresses(i),l.records.size(),0);
     chunks.clear();

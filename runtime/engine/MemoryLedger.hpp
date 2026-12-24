@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): runtime/engine/MemoryLedger.hpp at upstream commit d40c250f. Unchanged.
+// Derived from Splash (Apache-2.0): runtime/engine/MemoryLedger.hpp at upstream commit d40c250f. Modified for the Hy4 engine.
 #pragma once
 
 #include "engine/ReclaimClass.hpp"
@@ -108,6 +108,9 @@ struct ClaimSpec final {
   // A Host claim's pass while a start the host refused waits: short of
   // critical pressure, only it takes certain reuse (takeRights).
   bool forRefusedStart = false;
+  // A packed window trim changes the retained KV representation. It may
+  // reclaim clean expert chunks immediately, without waiting for writes.
+  bool packedTrim = false;
 };
 
 // Claims take ids from 1 up, never again: 64 bits never run out.
@@ -386,7 +389,7 @@ struct ClaimState final {
   Need need;
   bool waiting = false;
   double waitingSinceSeconds = 0.0;
-  // HY4_LEDGER with HY4_MEMORY_LOG: its wait's start was logged at once; its grant logs how long it lasted.
+  // HY4_LEDGER with a decision logger: its wait's start was logged at once; its grant logs how long it lasted.
   bool waitStartLogged = false;
   // Its request waits to retry an allocation the host refused
   // (Engine::syncClaims): that refusal counts in the host's deficit until

@@ -6,6 +6,7 @@
 #include <list>
 #include <memory>
 #include <span>
+#include <stdexcept>
 #include <vector>
 
 namespace splash::hy4 {
@@ -18,24 +19,37 @@ class PromptTail {
 public:
     using Bytes=std::span<std::byte>;
     using Key=std::shared_ptr<const void>;
-    explicit PromptTail(size_t capacity):limit(capacity) {}
-    size_t bytes() const noexcept {return used;}
-    bool restore(const Key &key,std::span<const uint32_t> tokens,std::span<const Bytes> pieces) {
-        if (!key) return false;
-        for (auto i=entries.begin();i!=entries.end();++i) {
-            if (i->anchor.lock()!=key || !std::ranges::equal(i->suffix,tokens)) continue;
-            if (pieces.size()!=i->lengths.size()) return false;
-            for (size_t j=0;j<pieces.size();++j)
-                if (pieces[j].size()!=i->lengths[j]) return false;
-            const auto *src=i->data.data();
+    // A saved strip; its holder keeps it when the entries here drop it.
+    struct Entry {
+        size_t size{};
+        std::weak_ptr<const void> anchor;
+        std::vector<uint32_t> suffix;
+        std::vector<size_t> lengths;
+        std::vector<std::byte> data;
+        void restore(std::span<const Bytes> pieces) const {
+            if (!fits(pieces)) throw std::logic_error("a saved prompt strip does not fit its pages");
+            const auto *src=data.data();
             for (auto block:pieces) {
                 std::memcpy(block.data(),src,block.size());
                 src+=block.size();
             }
-            entries.splice(entries.begin(),entries,i);
-            return true;
         }
-        return false;
+        bool fits(std::span<const Bytes> pieces) const noexcept {
+            return std::ranges::equal(lengths,pieces,{},{},[](Bytes block) {return block.size();});
+        }
+    };
+    using Strip=std::shared_ptr<const Entry>;
+    explicit PromptTail(size_t capacity):limit(capacity) {}
+    size_t bytes() const noexcept {return used;}
+    Strip find(const Key &key,std::span<const uint32_t> tokens,std::span<const Bytes> pieces) {
+        if (!key) return {};
+        for (auto i=entries.begin();i!=entries.end();++i) {
+            if ((*i)->anchor.lock()!=key || !std::ranges::equal((*i)->suffix,tokens)) continue;
+            if (!(*i)->fits(pieces)) return {};
+            entries.splice(entries.begin(),entries,i);
+            return entries.front();
+        }
+        return {};
     }
     void save(const Key &key,std::span<const uint32_t> tokens,std::span<const Bytes> pieces) {
         if (!key || tokens.empty() || pieces.empty()) return;
@@ -48,37 +62,30 @@ public:
             payload+=block.size();
         }
         for (auto i=entries.begin();i!=entries.end();) {
-            if (i->anchor.expired() || (i->anchor.lock()==key && std::ranges::equal(i->suffix,tokens))) {
-                used-=i->size;
+            if ((*i)->anchor.expired() || ((*i)->anchor.lock()==key && std::ranges::equal((*i)->suffix,tokens))) {
+                used-=(*i)->size;
                 i=entries.erase(i);
             } else ++i;
         }
         while (used>limit-size) {
-            used-=entries.back().size;
+            used-=entries.back()->size;
             entries.pop_back();
         }
-        Entry e;
-        e.size=size;
-        e.anchor=key;
-        e.suffix.assign(tokens.begin(),tokens.end());
-        e.lengths.reserve(pieces.size());
-        e.data.reserve(payload);
+        auto e=std::make_shared<Entry>();
+        e->size=size;
+        e->anchor=key;
+        e->suffix.assign(tokens.begin(),tokens.end());
+        e->lengths.reserve(pieces.size());
+        e->data.reserve(payload);
         for (auto block:pieces) {
-            e.lengths.push_back(block.size());
-            e.data.insert(e.data.end(),block.begin(),block.end());
+            e->lengths.push_back(block.size());
+            e->data.insert(e->data.end(),block.begin(),block.end());
         }
         entries.push_front(std::move(e));
         used+=size;
     }
 private:
-    struct Entry {
-        size_t size{};
-        std::weak_ptr<const void> anchor;
-        std::vector<uint32_t> suffix;
-        std::vector<size_t> lengths;
-        std::vector<std::byte> data;
-    };
-    std::list<Entry> entries;
+    std::list<Strip> entries;
     size_t limit,used{};
 };
 }

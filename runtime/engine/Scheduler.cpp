@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): runtime/engine/Scheduler.cpp at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+// Derived from Splash (Apache-2.0): runtime/engine/Scheduler.cpp at upstream commit d40c250f. Modified for the Hy4 engine.
 #include "engine/Scheduler.hpp"
 
 #include <algorithm>
@@ -60,35 +60,6 @@ uint64_t rowsOf(std::span<const model::PrefillLane> lanes) noexcept {
   return rows;
 }
 
-// Measurement switch, Hy4 only. HY4_PREFILL_PASSES: unset or "fork"
-// runs a group command in layer passes contended or not, as Splash does;
-// "contended" only while a lane of its priority or a higher one decodes;
-// "off" runs every command whole (the earlier engine).
-enum class PassMode { Fork, Contended, Off };
-PassMode passMode() {
-  static const PassMode mode = [] {
-    const char *value = std::getenv("HY4_PREFILL_PASSES");
-    const std::string_view text = value ? value : "";
-    if (text.empty() || text == "fork") return PassMode::Fork;
-    if (text == "contended") return PassMode::Contended;
-    if (text == "off") return PassMode::Off;
-    throw std::invalid_argument("HY4_PREFILL_PASSES must be fork, contended or off");
-  }();
-  return mode;
-}
-// Switch, Hy4 only. HY4_PASS_BOUND: unset or "1" bounds
-// every planned pass by G at a conservative cost a layer (layersWithinG);
-// "0" sizes passes from the median alone.
-bool passBound() {
-  static const bool on = [] {
-    const char *value = std::getenv("HY4_PASS_BOUND");
-    const std::string_view text = value ? value : "";
-    if (text.empty() || text == "1") return true;
-    if (text == "0") return false;
-    throw std::invalid_argument("HY4_PASS_BOUND must be 0 or 1");
-  }();
-  return on;
-}
 } // namespace
 
 Scheduler::Scheduler(SchedulerConfig config, const model::PrefillWorkSource &work)
@@ -298,16 +269,8 @@ std::vector<uint64_t> Scheduler::prefillAdmissionOrder(std::span<const PrefillAd
   // command planned before then.
   std::vector<Lane> restoring;
   restoring.reserve(in.restoring.size());
-  // HY4_RESTORE_JOIN=1, default off: a restoring
-  // start holds back no candidate, so starts that restore their prefix are
-  // admitted together and may prefill in one pass once they land.
-  static const bool restoreJoin = [] {
-    const char *v = std::getenv("HY4_RESTORE_JOIN");
-    return v && *v && std::string_view(v) != "0";
-  }();
-  if (!restoreJoin)
-    for (const auto &entry : in.restoring)
-      restoring.push_back(unstarted(entry));
+  for (const auto &entry : in.restoring)
+    restoring.push_back(unstarted(entry));
   // Admission starts only lanes their first command serves, overdue or left
   // waiting for no other prompt: one whose prompt the command ends, or one it
   // leads or that leads next, every lane ordered before it ending its prompt
@@ -450,14 +413,6 @@ void Scheduler::waited(double milliseconds) noexcept {
     decodeDebtMilliseconds_ = std::max(0.0, decodeDebtMilliseconds_ - std::max(0.0, milliseconds));
 }
 
-bool Scheduler::decodeCredit() noexcept {
-  static const bool on = [] {
-    const char *value = std::getenv("HY4_DECODE_CREDIT");
-    return !value || std::string_view(value) != "0";
-  }();
-  return on;
-}
-
 std::optional<BatchPlan> Scheduler::nextPrefill(const PlanInputs &in) const {
   std::optional<Planned> planned = planPrefill(readyLanes(in));
   // Its commit counts what planning it counted.
@@ -586,8 +541,6 @@ uint32_t Scheduler::passesFor(std::span<const model::PrefillLane> lanes, bool gr
   const double scale = std::max({1.0, double(rowsOf(lanes)) / measured_->rows,
                                  measured_->pairs ? double(layerPairs(lanes)) / double(measured_->pairs) : 1.0});
   const uint32_t passes = passesOver(layers, measured_->layerMilliseconds * scale);
-  if (!passBound())
-    return passes;
   return std::max(passes, boundedPasses(0, measured_->layerMilliseconds * scale, lengthClass(lanes), nullptr));
 }
 
@@ -605,9 +558,8 @@ BatchPlan Scheduler::nextPass(const BatchPlan &plan) const {
   const uint32_t layers = config_.limits.maximumPasses;
   BatchPlan next = followingPass(plan, layers);
   if (command_.timed && command_.attended)
-    next.passes = next.pass + (passBound() ? boundedPasses(next.layer, command_.layerMilliseconds,
-                                                           command_.lengthClass, &command_)
-                                           : passesOver(layers - next.layer, command_.layerMilliseconds));
+    next.passes = next.pass + boundedPasses(next.layer, command_.layerMilliseconds,
+                                            command_.lengthClass, &command_);
   return next;
 }
 
@@ -652,7 +604,6 @@ std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready
   // cut while a lane of its priority or a higher one decodes.
   const bool group = groups(leader);
   const bool cut = !group && contended(tier);
-  const bool split = group && passMode() != PassMode::Off && (passMode() == PassMode::Fork || contended(tier));
   Planned result;
   std::vector<model::PrefillLane> lanes{{leader.processed, ownRows(leader), leader.shape.indexPages}};
   // A layer's attention pairs bound the rows, which passes never lower.
@@ -664,7 +615,7 @@ std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready
     lanes.front().rows = unitRows;
     ++result.boundCuts;
   }
-  uint32_t passes = passesFor(lanes, split);
+  uint32_t passes = passesFor(lanes, group);
   const auto indexPageLanes = [&](const std::vector<model::PrefillLane> &with, std::span<const Lane> of,
                                   uint32_t passes) {
     uint32_t count = 0;
@@ -693,7 +644,7 @@ std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready
     with.push_back({view->processed, rows, view->shape.indexPages});
     if (rowsOf(with) > unitRows || lanesPastChunk(with) > config_.limits.lanesPastChunk || !withinPairs(with))
       continue;
-    const uint32_t joined = passesFor(with, split);
+    const uint32_t joined = passesFor(with, group);
     members.push_back(*view);
     if (indexPageLanes(with, members, joined) > config_.limits.indexPageLanes) {
       members.pop_back();
@@ -807,7 +758,7 @@ void Scheduler::commit(const BatchPlan &plan, const PlanInputs &in) {
   if (prefill && !plan.pass) {
     const std::vector<model::PrefillLane> lanes = prefillLanes(plan.items, in);
     command_ = {.rows = static_cast<uint32_t>(rowsOf(lanes)), .pairs = layerPairs(lanes)};
-    if (plan.passes > 1 && passBound()) {
+    if (plan.passes > 1) {
       const uint32_t layers = config_.limits.maximumPasses;
       command_.lengthClass = lengthClass(lanes);
       command_.layerPairs.resize(layers);
@@ -930,21 +881,19 @@ void Scheduler::complete(const BatchPlan &plan, std::span<const StepResult> resu
   if (timed) {
     // the decode command that overpays keeps the overpayment
     // as credit, at most its own wall, so decode gets its share on average
-    // and not a whole extra command each time a short pass owed less than a
-    // command (c3 cell b: 400 ms passes owed 100 ms, two 70 ms decodes ran,
-    // decode took 33% of the prompt's wall at share 0.25). HY4_DECODE_CREDIT=0
-    // restores the floor at 0.
+    // even when a short pass owes less than a command.
     if (!prefill) {
       if (decodeDebtMilliseconds_ > 0.0)
-        decodeDebtMilliseconds_ = std::max(decodeCredit() ? -wallMilliseconds : 0.0,
+        decodeDebtMilliseconds_ = std::max(-wallMilliseconds,
                                            decodeDebtMilliseconds_ - wallMilliseconds);
-      else if (!decodeCredit())
-        decodeDebtMilliseconds_ = 0.0;
     }
     else if (owesDecode && decodeShare_ > 0.0) {
       decodeDebtMilliseconds_ += decodeShare_ * wallMilliseconds;
     }
   }
+  // A prompt pass that ran nothing, its results read back, was no turn: the prompts keep theirs.
+  if (prefill && !sample.ran)
+    lastCommittedKind_ = WorkKind::Decode;
   // The next unit waits for decoders whose memory lands (waitsForDecoders)
   // until this one has ended for as long as it took, at most the decode gap
   // target: a unit beside a decoder is sized to that, where the command that

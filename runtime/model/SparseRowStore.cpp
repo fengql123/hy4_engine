@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): runtime/model/SparseRowStore.cpp at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+// Derived from Splash (Apache-2.0): runtime/model/SparseRowStore.cpp at upstream commit d40c250f. Modified for the Hy4 engine.
 #include "model/SparseRowStore.hpp"
 #include "model/WeightSource.hpp"
 #include "AwakeClock.hpp"

@@ -6,6 +6,7 @@
 #include <cmath>
 #include "metal/kernels/hy4/hy4_abi.h"
 #include <cstring>
+#include <cstdlib>
 #include <charconv>
 #include <random>
 #include <set>
@@ -16,7 +17,7 @@ namespace {
 namespace fs=std::filesystem;
 
 void check(bool good,const std::string &reason) {
-  if (!good) throw std::runtime_error("F4s: "+reason);
+  if (!good) throw std::runtime_error("Hy4: "+reason);
 }
 NSString *string(id value) {
   check([value isKindOfClass:NSString.class],"string required");
@@ -154,20 +155,32 @@ void trunk(Manifest &m,const Source &s) {
       a.outputScale=take(@"s","F32",{a.out,a.in/a.scaleGroup});
     } else {
       a.n=small(number(t[@"n"]));
-      a.stagger=code=="stg48" || code=="stg64";
-      if (a.stagger) {
-        const bool smallRate=code=="stg48";
-        a.mult=hex(t[@"affine_mul"]); a.mask=hex(t[@"affine_mask"]);
-        check(a.n==(smallRate ? 48u : 64u) && number(t[@"window"])==(smallRate ? 18u : 16u) &&
-              a.mult==0x6a42e9dbu && a.mask==0x8fc08fc0u && hex(t[@"affine_add"])==0x9e3779b9u &&
-              text(t[@"table"])=="stagger" && [t[@"table_unit"] isKindOfClass:NSNumber.class] &&
-              [t[@"table_unit"] doubleValue]==0.03125,"stagger codebook");
+      a.window=small(number(t[@"window"]));
+      if (code=="quad" || code=="pair") {
+        a.code=code=="quad" ? Matrix::Code::Quad : Matrix::Code::Pair;
+        a.rot=small(number(t[@"rot"]));
+        a.mult=hex(t[@"mult"]); a.mask=hex(t[@"mask0"]); a.mask1=hex(t[@"mask1"]);
+        id f=t[@"factor"];
+        check([f isKindOfClass:NSNumber.class] && CFGetTypeID((__bridge CFTypeRef)f)!=CFBooleanGetTypeID(),
+              "matrix factor");
+        a.factor=[f floatValue];
+        if (code=="quad") {
+          check(a.window==20 && a.rot==13 && a.factor==8192 && a.mask1==0x8ec08ec0 &&
+                ((a.n==40 && a.mult==0x6a42e9db && a.mask==0x8f408f00) ||
+                 (a.n==48 && a.mult==0xd859c273 && a.mask==0x8f808f80)), "QUAD codebook");
+        } else {
+          check(a.rot==3 && a.factor==4096 && a.mask1==0x8f808f80 &&
+                ((a.n==56 && a.window==18 && a.mult==0x42c63f17 && a.mask==0x8f008e80) ||
+                 (a.n==64 && a.window==16 && a.mult==0xa55a0439 && a.mask==0x8f808f80)), "PAIR codebook");
+        }
       } else {
-        check(code=="spec1" && number(t[@"window"])==15,"SPEC1 codebook");
         a.mult=hex(t[@"spec1_mult"]); a.mask=hex(t[@"spec1_mask"]);
+        check(code=="spec1" && a.window==16 && number(t[@"bits"])==a.n/16 &&
+              ((a.n==80 && a.mult==0x80040719 && a.mask==0x8ff08ff8) ||
+               (a.n==96 && a.mult==0xc0001b27 && a.mask==0x8ff88ff4)), "SPEC1 codebook");
       }
       a.blockIn=small(number(t[@"in_had_block"])); a.blockOut=small(number(t[@"out_had_block"]));
-      check(a.n && a.n<=128 && number(t[@"bits"])==a.n/16 && a.n%16==0 && a.blockIn==128 &&
+      check(a.blockIn==128 &&
             (a.blockOut==64 || a.blockOut==128) && !(a.in%a.blockIn) && !(a.out%a.blockOut),"trunk layout");
       a.data=take(@"tiles","U16",{a.in/16,a.out/16,a.n});
       a.inputScale=take(@"suh","F16",{a.in});
@@ -193,7 +206,7 @@ void trunk(Manifest &m,const Source &s) {
   ranges.validate(16+prefix[1],false);
 }
 
-void safe(Manifest &m,const Source &s,const std::string &cls,const fs::path &tables) {
+void safe(Manifest &m,const Source &s,const std::string &cls) {
   uint64_t count;
   s->readFile(0,{reinterpret_cast<uint8_t *>(&count),8});
   auto header=json(s,8,count);
@@ -213,17 +226,32 @@ void safe(Manifest &m,const Source &s,const std::string &cls,const fs::path &tab
   ranges.validate(0,true);
   if (cls!="embedding" && cls!="drafter") return;
   auto meta=dict(header[@"__metadata__"]);
-  check(text(meta[@"codebook"])=="spec1" && text(meta[@"format"])=="stq" &&
-        text(meta[@"window"])=="15" && !banks.empty(),"STQ metadata");
+  check(text(meta[@"format"])=="stq" && !banks.empty(),"STQ metadata");
+  auto code=text(meta[@"codebook"]);
   auto n=small(16ull*parse(text(meta[@"k"])));
-  // The STQ files refer to the spec1-w15 table by name. The .hy4t files
-  // contain their own multipliers and masks even at the same rate.
-  auto table=json(std::make_shared<model::WeightSource>(tables/"spec1-w15.json"));
-  auto row=array(table[[NSString stringWithFormat:@"%u",n]]);
-  check(row.count==2,"unknown STQ width");
+  Matrix grid;
+  grid.group=cls; grid.n=n;
+  if (code=="pair") {
+    check(cls=="drafter" && n==64 && text(meta[@"n"])=="64" && text(meta[@"window"])=="16","PAIR STQ layout");
+    grid.code=Matrix::Code::Pair;
+    grid.window=16;
+    grid.mult=hex(meta[@"mult"]); grid.mask=hex(meta[@"mask0"]); grid.mask1=hex(meta[@"mask1"]);
+    grid.rot=parse(text(meta[@"rot"]));
+    auto scale=text(meta[@"factor"]);
+    auto end=scale.data()+scale.size();
+    auto [pos,ec]=std::from_chars(scale.data(),end,grid.factor);
+    check(grid.rot==3 && grid.mult==0xa55a0439 && grid.mask==0x8f808f80 && grid.mask1==grid.mask &&
+          ec==std::errc{} && pos==end && grid.factor==4096,
+          "PAIR STQ constants");
+  } else {
+    check(cls=="embedding" && code=="spec1" && n==96 && text(meta[@"window"])=="15",
+          "embedding codebook");
+    grid.window=15;
+    grid.mult=0xd0003751;
+    grid.mask=0x8ff98fff;
+  }
   for (auto &base:banks) {
-    Matrix a;
-    a.group=cls; a.n=n; a.mult=hex(row[0]); a.mask=hex(row[1]);
+    Matrix a=grid;
     a.data=m.tensors.at(base+".trellis");
     a.inputScale=m.tensors.at(base+".suh");
     a.outputScale=m.tensors.at(base+".svh");
@@ -263,7 +291,7 @@ void describe(Manifest &m) {
 }
 } // namespace
 
-Manifest Manifest::load(const fs::path &path,bool verify,const fs::path &tables) {
+Manifest Manifest::load(const fs::path &path,bool verify) {
   @autoreleasepool {
     Manifest m;
     auto root=fs::canonical(path);
@@ -272,11 +300,10 @@ Manifest Manifest::load(const fs::path &path,bool verify,const fs::path &tables)
     auto list=array(top[@"files"]);
     m.name=text(top[@"name"]);
     const auto identity=digest(manifest);
-    check(m.name==hy4::Descriptor::weight &&
-          (identity==hy4::Descriptor::manifestSha256 || identity==hy4::Descriptor::releaseManifestSha256) &&
-          text(top[@"codec"])=="HY4TRK v0 with stg48 and stg64" &&
-          number(top[@"parts"])==list.count,"manifest identity");
-    std::map<uint32_t,std::vector<Source>> routed;
+    bool shipped=m.name==hy4::Descriptor::weight &&
+          identity==hy4::Descriptor::manifestSha256 &&
+          text(top[@"codec"])=="HY4TRK v0 with QUAD and shifted PAIR";
+    check(shipped && number(top[@"parts"])==list.count,"manifest identity");
     std::map<std::string,uint64_t> totals;
     std::set<fs::path> seen;
     for (id value in list) @autoreleasepool {
@@ -293,12 +320,11 @@ Manifest Manifest::load(const fs::path &path,bool verify,const fs::path &tables)
       try {
         if (cls=="experts") {
           auto stem=p.stem().string();
-          check(stem.starts_with('L') && (p.extension()==".hy4x" || p.extension()==".hy4e"),"expert file");
-          auto &parts=routed[parse(stem.substr(1))];
-          if (p.parent_path().filename()=="add") parts.push_back(s);
-          else parts.insert(parts.begin(),s);
+          check(stem.starts_with('L') && p.extension()==".hy4x","expert file");
+          auto index=parse(stem.substr(1));
+          check(m.experts.emplace(index,readLayer(s)).second,"duplicate expert layer");
         } else if (cls=="trunk") trunk(m,s);
-        else if (cls=="bf16_rest" || cls=="embedding" || cls=="drafter") safe(m,s,cls,tables);
+        else if (cls=="bf16_rest" || cls=="embedding" || cls=="drafter") safe(m,s,cls);
         // Remaining files in this pinned pack are outside the text graph.
         // Their byte counts and optional payload digests are still checked.
         s->checkUnchanged();
@@ -309,17 +335,7 @@ Manifest Manifest::load(const fs::path &path,bool verify,const fs::path &tables)
     auto expected=dict(top[@"totals"]);
     check(m.bytes==number(top[@"total_bytes"]) && totals.size()==expected.count ,"incomplete file set");
     for (NSString *key in expected) check(totals.at(text(key))==number(expected[key]),"class total");
-    for (auto &[index,parts]:routed) m.experts.emplace(index,readLayer(parts));
     describe(m);
-    // The selectable X16 path accepts only codebooks validated on the
-    // signed-byte grid. An unknown rate stays on the ordinary product.
-    auto whitelist=json(std::make_shared<model::WeightSource>(tables/"spec1-byte.json"));
-    for (id row in array(whitelist[@"codes"])) {
-      auto spec=dict(row);
-      for (auto &[name,a]:m.matrices)
-        if (!a.stagger && a.n==number(spec[@"n"]) && a.mask==hex(spec[@"mask"]) && a.mult==hex(spec[@"mult"]))
-          a.byteGrid=true;
-    }
     auto config=root/"tokenizer/config.json";
     if (fs::exists(config)) {
       auto cfg=json(std::make_shared<model::WeightSource>(config));

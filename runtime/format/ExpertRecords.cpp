@@ -12,7 +12,7 @@ namespace splash::format {
 namespace {
 static_assert(std::endian::native == std::endian::little);
 void require(bool ok, const char *why) {
-  if (!ok) throw std::runtime_error(std::string("F4s expert directory: ") + why);
+  if (!ok) throw std::runtime_error(std::string("Hy4 expert directory: ") + why);
 }
 
 struct Bytes {
@@ -37,95 +37,96 @@ uint32_t narrow(uint64_t v) {
   return uint32_t(v);
 }
 
-// RM_MAXROUND uses the exact maximum of the generated lanes. PAIR1 rounds
-// the sum of each pair of halves to half before measuring that maximum.
-float maximum(const Case &c) {
-  float m = 0;
-  for (uint32_t i=0; i<(1u<<c[2]); ++i) {
-    uint32_t p=i*c[3];
-    for (uint32_t x : {p & c[5], std::rotl(p,int(c[4])) & c[6]}) {
-      auto a=std::bit_cast<_Float16>(uint16_t(x));
-      auto b=std::bit_cast<_Float16>(uint16_t(x>>16));
-      if (c[0]) m=std::max(m,std::abs(float(_Float16(float(a)+float(b)))));
-      else m=std::max({m,std::abs(float(a)),std::abs(float(b))});
-    }
-  }
-  require(std::isfinite(m) && m>0, "invalid lane magnitude");
-  return m;
-}
+// A rate identifies a single exact grid. The last two fields are the
+// little-endian words of the signed lane table's SHA-256 prefix.
+struct Grid {
+  uint32_t n, mult, rotation, mask0, mask1, exponent;
+  float unit;
+  uint64_t low, high;
+};
 
-Case decode(const Bytes &b, size_t p, bool v1) {
-  auto type=b.u8(p+2);
-  uint32_t form=v1 ? type&15 : type-1;
-  uint32_t variant=v1 ? type>>4 : 0;
-  uint32_t n=v1 ? b.u8(p+3) : b.u16(p+4);
-  uint32_t w=v1 ? b.u8(p+5) : b.u8(p+6);
-  require(form<=1 && (!variant || variant==(form?4u:5u)), "unsupported code family");
-  require(!(n%2) && n>=16 && n<=64 && (w==16 || (v1 && (w==18 || w==20))), "code width");
-  require(b.u8(p+(v1?4:3))==(form?2:4), "code dimension");
-  auto row=p+(v1?16:8);
-  Case c{form,n,w,b.u32(row),b.u32(row+4)%32,b.u32(row+8),b.u32(row+12),0,0,bits(1),0};
-  double unit=v1 ? b.at<double>(p+8) : b.at<float>(p+32);
-  require(float(unit)==unit && std::isfinite(unit) && unit>0, "code unit");
-  if (variant) {
-    c[7]=1; c[8]=bits(maximum(c)); c[10]=bits(float(unit));
-  } else if (v1 || (b.u8(p+7)&1)) {
-    c[10]=bits(std::ldexp(float(unit),int(b.at<int8_t>(p+(v1?7:36)))));
-  } else {
-    require(b.u8(p+7)&2, "v0 rounding flags");
-    c[7]=2; c[8]=b.u32(p+28); c[9]=form?bits(1):b.u32(p+24); c[10]=bits(float(unit));
-  }
-  return c;
+Case decode(const Bytes &b, size_t p) {
+  static constexpr Grid grids[] = {
+    {16, 0x7bbcc9e1,  3, 0x8ec08f00, 0x8f808f00, 18, 0.01928611285984516f,
+     0xe8dc3fef7f836224ull, 0x5024bff546005957ull},
+    {20, 0x4a0fa671,  3, 0x8e808ec0, 0x8f408f40, 18, 0.019514013081789017f,
+     0x1291609ba172c5ffull, 0xbd5a94158f0e4a4aull},
+    {24, 0x82439e6f, 19, 0x8e408e40, 0x8e808ec0, 18, 0.02047024853527546f,
+     0xc996d4137153a177ull, 0x3bf7a0cec3f5cb2dull},
+    {28, 0x4709cabf, 29, 0x8e808e80, 0x8e808e80, 17, 0.04069702327251434f,
+     0xc2325bd3503caf63ull, 0x396f988a690294f8ull},
+    {32, 0x8db540c9, 19, 0x8ec08e80, 0x8f008e80, 18, 0.019980601966381073f,
+     0x1dc5321674cd4f5bull, 0x72587d92b036f9f5ull},
+    {36, 0x75639e49,  3, 0x8ec08ec0, 0x8f808f00, 18, 0.019404439255595207f,
+     0xeb4ea0e8f7fd60e1ull, 0xcce7262d30f68483ull},
+    {40, 0x6a42e9db, 13, 0x8f408f00, 0x8ec08ec0, 18, 0.019519522786140442f,
+     0x95c6620d26919b83ull, 0xd3bd1405a91638a3ull},
+    {44, 0xcc19c271, 13, 0x8f408f00, 0x8ec08ec0, 18, 0.01951967552304268f,
+     0x21849cf3cfc83be3ull, 0x5c9d8c2ebda42746ull},
+    {48, 0xd859c273, 13, 0x8f808f80, 0x8ec08ec0, 18, 0.019184527918696404f,
+     0x2e12c988d4e9da8dull, 0x3c810a7e8d40e941ull},
+    {52, 0x215b4db9,  3, 0x8e808f80, 0x8f008f80, 17, 0.027112586423754692f,
+     0xeb1f1dcef606cc4aull, 0x7cd9b144a0411cfaull},
+    {56, 0x42c63f17,  3, 0x8f008e80, 0x8f808f80, 17, 0.02711014822125435f,
+     0xcd72d784afc89cf9ull, 0xa2d09db0d6156ca2ull},
+    {60, 0x215b5da9,  3, 0x8e808f80, 0x8f808f80, 17, 0.026810666546225548f,
+     0x6f5b13033c173afcull, 0x6002b64fefb838faull},
+    {64, 0x215b4db9,  3, 0x8f808f80, 0x8f808f80, 17, 0.026241566985845566f,
+     0x4d236ab5abe6ccfdull, 0x988d02fbc3619391ull},
+    {72, 0x46c63e17,  3, 0x8f808f80, 0x8f808f80, 17, 0.026237258687615395f,
+     0x78c716f97c456554ull, 0x603a49311cea229bull},
+  };
+  uint32_t n=b.u8(p+3);
+  auto g=std::ranges::find(grids,n,&Grid::n);
+  require(g!=std::end(grids),"expert rate");
+  const bool pair=n>48;
+  require(b.u8(p+2)==pair && b.u8(p+4)==(pair?2:4) && b.u8(p+5)==18 &&
+          b.u8(p+6)==4 && b.u8(p+7)==g->exponent && b.at<double>(p+8)==g->unit,
+          "expert class");
+  require(b.u32(p+16)==g->mult && b.u32(p+20)==g->rotation && b.u32(p+24)==g->mask0 &&
+          b.u32(p+28)==g->mask1 && b.u64(p+48)==g->low && b.u64(p+56)==g->high,
+          "expert codebook");
+  return {pair,n,18,g->mult,g->rotation,g->mask0,g->mask1,bits(std::ldexp(g->unit,int(g->exponent)))};
 }
 
 struct Part {
   Source src;
-  bool v1{};
   uint64_t directory{}, data{};
-  std::vector<std::pair<uint16_t, Case>> codes;
   std::map<uint16_t, uint32_t> keys;
   Bytes table;
-  Part(const Source &s, Layer &layer, uint32_t fid) : src(s), table(s,0,256) {
+  Part(const Source &s, Layer &layer) : src(s), table(s,0,256) {
     const auto *h=table.data.data();
-    v1=std::memcmp(h,"HY4EXV1\0",8)==0;
-    require(v1 || std::memcmp(h,"HY4EXP\0\0",8)==0,"magic");
-    require(table.u32(8)==(v1?3u:0u) && table.u64(56)==s->bytes(), "version or file size");
-    require(!v1 || !table.u32(144), "hybrid table");
+    require(std::memcmp(h,"HY4EXV1\0",8)==0 && table.u32(8)==3 && table.u64(56)==s->bytes(),
+            "magic, version or file size");
+    require(!table.u32(28) && !table.u32(144),"expert flags");
     auto index=table.u32(12), count=table.u32(16), hidden=table.u32(20);
-    require(index && count && count<=64*8 && hidden && hidden%32==0 && hidden<=UINT16_MAX, "dimensions");
-    require(v1 || table.u32(24)==hidden, "v0 intermediate");
-    if (!fid) {
-      layer.hidden=hidden; layer.index=index;
-      layer.records.resize(count); layer.desc.resize(count);
-    }
-    require(layer.index==index && layer.hidden==hidden && count==layer.records.size(),"overlay mismatch");
-    uint32_t nc=table.u32(v1?24:28);
+    require(index && count==512 && hidden==1536, "dimensions");
+    layer.hidden=hidden; layer.index=index;
+    layer.records.resize(count); layer.desc.resize(count);
+    uint32_t nc=table.u32(24);
     uint64_t co=table.u64(32);
     directory=table.u64(40);
     data=table.u64(48);
-    require(nc && nc<=UINT16_MAX && co>=256 && co<=directory && directory<=data &&
-            data<=s->bytes() && data%64==0 && nc<=(directory-co)/64 &&
-            count<=(data-directory)/64 && data<=(16u<<20), "directory extents");
+    require(nc && nc<=UINT16_MAX && co==256 && directory==co+64*nc &&
+            data==directory+64*count && data<=s->bytes(), "directory extents");
     s->setDataOffset(data);
     table=Bytes(s,0,data);
     for (uint64_t p=co; p<co+64*nc; p+=64) {
       auto id=table.u16(p);
-      require(keys.emplace(id,0).second,"duplicate class");
-      codes.emplace_back(id, decode(table,p,v1));
+      require(keys.emplace(id,layer.cases.size()).second,"duplicate class");
+      layer.cases.push_back(decode(table,p));
     }
-    keys.clear();
     std::vector<std::pair<uint64_t,uint32_t>> intervals;
     for (uint32_t i=0;i<count;++i) {
       uint64_t p=directory+64*i;
       bool keep=(table.u8(64+i/8)>>(i%8))&1;
-      require(table.u16(p)==i && (v1?table.u16(p+2):table.u8(p+2))==keep, "mask or record id");
+      require(table.u16(p)==i && table.u16(p+2)==keep, "mask or record id");
       if (!keep) continue;
       auto &r=layer.records[i];
-      require(!r,"duplicate overlay record");
-      r.file=fid; r.width=v1?table.u16(p+4):hidden;
-      r.size=v1?narrow(table.u64(p+16)):table.u32(p+20);
-      r.offset=table.u64(p+(v1?8:24));
-      require(r.width && !(r.width%128) && r.offset>=data && r.offset<=s->bytes() &&
+      r.width=table.u16(p+4);
+      r.size=narrow(table.u64(p+16));
+      r.offset=table.u64(p+8);
+      require(r.width>=768 && r.width<=hidden && !(r.width%128) && r.offset>=data && r.offset<=s->bytes() &&
               r.size && r.size<=s->bytes()-r.offset && !(r.offset%64) && !(r.size%64), "record extent");
       r.scaleBytes=4*hidden+6*r.width;
       intervals.emplace_back(r.offset,r.size);
@@ -139,53 +140,21 @@ struct Part {
     require(end==s->bytes(),"trailing payload");
   }
 
-  uint32_t key(Layer &layer, uint16_t id) {
-    if (keys.contains(id)) return keys.at(id);
-    for (auto &[cid,c]:codes) {
-      if (!v1 && cid!=id) continue;
-      auto &list=layer.cases;
-      auto it=std::find(list.begin(),list.end(),c);
-      uint32_t k=narrow(it-list.begin());
-      require(k<UINT16_MAX,"class index overflow");
-      if (it==list.end()) list.push_back(c);
-      keys.emplace(cid,k);
-    }
-    require(keys.contains(id),"unknown panel class");
-    return keys.at(id);
-  }
 };
 
 void addRecord(Layer &l, Part &f, uint32_t e) {
   auto &r=l.records[e];
   uint32_t h=l.hidden, k=r.width;
-  auto p=f.directory+64*e;
   auto &d=l.desc[e];
-  d={r.file,k,0,narrow(l.items.size()),bits(1),0,0,0};
+  d={0,k,0,narrow(l.items.size()),0,0,0,0};
   const uint64_t rel=r.offset-f.data;
-  if (!f.v1) {
-    d[2]=narrow(rel/2); d[4]=f.table.u32(p+16);
-    require(std::isfinite(f.table.at<float>(p+16)),"gain");
-    uint64_t pos=r.scaleBytes;
-    for (uint32_t proj=0;proj<3;++proj) {
-      auto key=f.key(l,f.table.u8(p+10+proj));
-      auto n=l.cases[key][1];
-      require(f.table.u16(p+4+2*proj)==n && f.table.u64(p+32+8*proj)==r.offset+pos,"v0 stream");
-      for (uint32_t pair=0;pair<h/32;++pair) {
-        l.items.push_back({key|(key<<16),narrow((rel+pos)/4)});
-        pos+=4*(h/16)*n;
-      }
-      (proj==0?r.gateBytes:proj==1?r.upBytes:r.downBytes)=narrow(uint64_t(h)*h/128*n);
-    }
-    require(pos==r.size,"v0 payload");
-    return;
-  }
   // The record prefix ends after the row permutation. Read no tile data.
   const uint32_t ng=k/16, nd=h/16;
   auto prefix=std::min(r.size, uint32_t(256+2*(2*ng+nd+k)));
   Bytes b(f.src,r.offset,prefix);
-  require(b.u16(0)==k && b.u16(2)==ng && b.u16(4)==nd && !(b.u16(6)&3),"v1 dimensions or permutation mode");
+  require(b.u16(0)==k && b.u16(2)==ng && b.u16(4)==nd && b.u16(6)==4096 && b.u32(36)==k/128,"v1 dimensions or permutation mode");
   uint32_t cls=b.u32(8), perm=b.u32(12), sc=b.u32(20), w=b.u32(24);
-  require(cls>=48 && uint64_t(cls)+2*(2*ng+nd)<=perm &&
+  require(cls==64 && uint64_t(cls)+2*(2*ng+nd)<=perm &&
           uint64_t(perm)+2*k<=sc && sc%2==0 && uint64_t(sc)+r.scaleBytes<=w &&
           w%4==0 && uint64_t(w)+b.u32(28)==r.size,"v1 offsets");
   std::vector<uint8_t> seen(h);
@@ -196,34 +165,33 @@ void addRecord(Layer &l, Part &f, uint32_t e) {
   d[2]=narrow((rel+sc)/2);
   l.items.resize(l.items.size()+ng+nd/2);
   uint64_t words=0;
-  auto pair=[&](uint32_t i,uint32_t dst,uint32_t tiles,uint32_t &bytes) {
-    auto a=f.key(l,b.u16(cls+2*i)), c=f.key(l,b.u16(cls+2*i+2));
-    l.items[d[3]+dst]={a|(c<<16),narrow((rel+w)/4+words)};
-    uint32_t count=tiles*(l.cases[a][1]+l.cases[c][1])/2;
+  // Gate, up and down share a single class. Panels are interleaved in pairs.
+  const uint16_t id=b.u16(cls);
+  for (uint32_t i=1;i<2*ng+nd;++i) require(b.u16(cls+2*i)==id,"mixed expert classes");
+  const auto key=f.keys.at(id);
+  auto pair=[&](uint32_t dst,uint32_t tiles,uint32_t &bytes) {
+    l.items[d[3]+dst]={key,narrow((rel+w)/4+words)};
+    uint32_t count=tiles*l.cases[key][1];
     words+=count;
     bytes+=4*count;
   };
   for (uint32_t i=0;i<ng;i+=2) {
-    pair(i,i/2,nd,r.gateBytes);
-    pair(ng+i,(ng+i)/2,nd,r.upBytes);
+    pair(i/2,nd,r.gateBytes);
+    pair((ng+i)/2,nd,r.upBytes);
   }
   require(words*4==b.u32(32),"panel floor or down offset");
-  for (uint32_t i=0;i<nd;i+=2) pair(2*ng+i,ng+i/2,ng,r.downBytes);
+  for (uint32_t i=0;i<nd;i+=2) pair(ng+i/2,ng,r.downBytes);
   require(words*4==b.u32(28),"v1 panel sizes");
 }
 } // namespace
 
-Layer readLayer(std::span<const Source> files) {
-  require(!files.empty() && files.size()<=2,"expected main and optional overlay");
+Layer readLayer(const Source &file) {
   Layer l;
-  std::vector<Part> parts;
-  for (auto &file:files) {
-    parts.emplace_back(file,l,narrow(parts.size()));
-    l.sources.push_back(file);
-  }
+  l.source=file;
+  Part part(file,l);
   for (uint32_t i=0; i<l.records.size(); ++i)
-    if (auto &r=l.records[i]) addRecord(l,parts[r.file],i);
-  for (auto &s:files) s->checkUnchanged();
+    if (l.records[i]) addRecord(l,part,i);
+  file->checkUnchanged();
   return l;
 }
 
@@ -232,8 +200,8 @@ std::string Layer::definitions() const {
   uint32_t i=0;
   for (auto &c:cases) {
     char t[256];
-    std::snprintf(t,sizeof(t)," X(%uu, %uu, %uu, %uu, 0x%08xu, %uu, 0x%08xu, 0x%08xu, %uu, 0x%08xu, 0x%08xu, 0x%08xu)",
-                  i++,c[0],c[1],c[2],c[3],c[4],c[5],c[6],c[7],c[8],c[9],c[10]);
+    std::snprintf(t,sizeof(t)," X(%uu, %uu, %uu, %uu, 0x%08xu, %uu, 0x%08xu, 0x%08xu, 0x%08xu)",
+                  i++,c[0],c[1],c[2],c[3],c[4],c[5],c[6],c[7]);
     s+=t;
   }
   return s;
@@ -242,6 +210,6 @@ std::string Layer::definitions() const {
 uint32_t Layer::rebase(uint32_t id,uint64_t slot) const {
   const auto &r=records.at(id);
   require(r && !(slot%4),"unaligned slot or masked record");
-  return narrow(slot/4)-narrow((r.offset-sources.at(r.file)->dataOffset())/4);
+  return narrow(slot/4)-narrow((r.offset-source->dataOffset())/4);
 }
 } // namespace splash::format

@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): dev/tests/engine/sparse_row_store_test.cpp at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+// Derived from Splash (Apache-2.0): dev/tests/engine/sparse_row_store_test.cpp at upstream commit d40c250f. Modified for the Hy4 engine.
 // A sparse row store stages exactly the rows of the source a command reads,
 // each distinct row once; caches them within its byte budget, least recently
 // used first out; reads with its readers and the staging thread, so a stage

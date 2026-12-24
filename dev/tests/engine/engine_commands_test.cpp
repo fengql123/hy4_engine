@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): dev/tests/engine/engine_commands_test.cpp at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+// Derived from Splash (Apache-2.0): dev/tests/engine/engine_commands_test.cpp at upstream commit d40c250f. Modified for the Hy4 engine.
 #include "EngineTestSupport.hpp"
 #include "MemoryPasses.hpp"
 #include "TestChecks.hpp"
@@ -1117,6 +1117,35 @@ void testACaptureCutReplansWithARowCap() {
           "the next command did not go on from the boundary");
 }
 
+// Where the weights stream, the command that reaches a prompt's replay point takes the KV of the rows past it before it
+// runs: growth refused once that state has its buffers cuts no rows off, which would go through every layer again. A
+// model held in memory ends the command there.
+void testAStreamedPromptsLastRowsRunWithItsReplayPoint() {
+  for (const bool streams : {false, true}) {
+    test::TestKvStorage storage(64, 4096, 4);
+    KvPool pool(storage, 0);
+    engine::Cache cache(pool, nullptr, nullptr);
+    Executor model;
+    test::commandShape(model::ExecutionLimits::prefillTokenBudget, 1, streams)(model);
+    RanRows commands;
+    recordPrefills(model, commands);
+    bool refusing = false;
+    model.reservationObserver = [&] { refusing = true; };
+    model.submitObserver = [&] { refusing = false; };
+    storage.growthAllowed = [&](uint32_t) { return !refusing; };
+    Events events;
+    engine::Engine engine(test::engineConfig(), cache, model, events);
+    guardReleases(storage, engine);
+    // Four pages an extent: the last token's page needs a second one.
+    engine.submit(request(1, std::vector<uint32_t>(129, 7)));
+    runUntilIdle(engine);
+    require(events.completedCount == 1 && engine.snapshot().captureCuts == (streams ? 0U : 1U) &&
+                commands == (streams ? RanRows{{{1, 129}}} : RanRows{{{1, 128}}, {{1, 1}}}),
+            streams ? "a streamed prompt ran its last row as a command of its own"
+                    : "a prompt of a model in memory did not end at the boundary past which its KV was refused");
+  }
+}
+
 // A capture cut's row cap holds for its tick only: the next tick plans the lane's
 // command uncut and admits no prompt that command cannot hold (a long prompt's
 // 24 sparing rows fit beside the cut's 4096 rows, not the next command's 8192).
@@ -1389,6 +1418,7 @@ std::span<const test::TestCase> commandsTests() {
       {"testAnEndedLaneLeavesAStartResident", testAnEndedLaneLeavesAStartResident},
       {"testALaneJoinsWithTheRowsThatSpareItACommand", testALaneJoinsWithTheRowsThatSpareItACommand},
       {"testACaptureCutReplansWithARowCap", testACaptureCutReplansWithARowCap},
+      {"testAStreamedPromptsLastRowsRunWithItsReplayPoint", testAStreamedPromptsLastRowsRunWithItsReplayPoint},
       {"testARowCapEndsWithItsTick", testARowCapEndsWithItsTick},
       {"testAPartialAdmissionReplansWithoutTheDeniedLane", testAPartialAdmissionReplansWithoutTheDeniedLane},
       {"testReplansPerTickAreBounded", testReplansPerTickAreBounded},

@@ -1,4 +1,4 @@
-# Derived from Splash (Apache-2.0): dev/tests/server/test_chat_templates.py at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+# Derived from Splash (Apache-2.0): dev/tests/server/test_chat_templates.py at upstream commit d40c250f. Modified for the Hy4 engine.
 import copy
 import json
 import tempfile
@@ -103,7 +103,7 @@ def chat_frontend(template, **options):
     return fixtures.make_frontend(
         chat_tokenizer(template, "<｜hy_start:opensource｜>", "<｜hy_end:opensource｜>"),
         None,
-        "f4s",
+        "hy4",
         4096,
         10,
         2,
@@ -151,7 +151,7 @@ class ChatTemplateFrontendTests(unittest.TestCase):
 
     def post(self, harness, path, body, status=200):
         code, _, payload = harness.request(
-            "POST", path, {"model": "f4s", **body}
+            "POST", path, {"model": "hy4", **body}
         )
         self.assertEqual(code, status, payload)
         return json.loads(payload)

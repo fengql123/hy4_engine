@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): dev/tests/engine/expert_chunk_layout_test.cpp at upstream commit d40c250f. Unchanged.
+// Derived from Splash (Apache-2.0): dev/tests/engine/expert_chunk_layout_test.cpp at upstream commit d40c250f. Added Hy4 growth split checks.
 // How an expert store's size lays its slots out in chunks (model::
 // streamedExpertChunkLayout and wholeExpertChunkLayout), at two layouts: one
 // whose planes each fill whole regions, and one whose slots fill them only
@@ -18,6 +18,7 @@
 // most that many is not. A size of one block is its floor chunk alone,
 // refused when the largest buffer does not hold it.
 #include "TestChecks.hpp"
+#include "cache/ExpertCache.hpp"
 #include "model/ExpertChunkLayout.hpp"
 
 #include <algorithm>
@@ -308,10 +309,35 @@ void oneBlockSizes() {
     }
 }
 
+void partiallyFundedGrowth() {
+  using Cache = ::hy4::ExpertCache;
+  const std::array<Cache::Id, 4> sizes{64, 128, 64, 128};
+  const std::array<Cache::Bytes, 3> chunks{256, 256, 128};
+  Cache cache(sizes, 2, chunks);
+  cache.beginStep(true, 1);
+  cache.beginLayer(0, std::array<Cache::Id, 1>{0}, std::array<Cache::Id, 2>{1, 0});
+  const auto held = cache.admit([](auto, auto) {}).front().slot;
+  require(held != Cache::none, "could not place floor record");
+  const auto offset = cache.address(held).offset;
+  const std::array<Cache::Bytes, 3> split{64, 128, 64};
+  cache.splitGrowth(split);
+  for (const auto bytes : split)
+    require(cache.nextGrowth() == bytes && cache.grow(), "wrong split growth");
+  require(cache.stats().capacity == 512 && cache.nextGrowth() == 128, "lost tail after split");
+  const auto evict = [](auto, auto) {};
+  require(cache.shrink(evict) == 64 && cache.shrink(evict) == 128 && cache.shrink(evict) == 64,
+          "wrong split shrink");
+  require(cache.lookup(0, 0) == held && cache.address(held).offset == offset, "floor record moved");
+  cache.reset();
+  while (cache.grow()) {}
+  require(cache.stats().capacity == 640, "split changed total capacity");
+}
+
 } // namespace
 
 int main() {
   try {
+    partiallyFundedGrowth();
     floorShareAndElasticChunks();
     elasticChunkBytes();
     floorMinimum();

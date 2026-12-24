@@ -1,4 +1,4 @@
-# Derived from Splash (Apache-2.0): dev/tests/server/test_preparation.py at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+# Derived from Splash (Apache-2.0): dev/tests/server/test_preparation.py at upstream commit d40c250f. Modified for the Hy4 engine.
 import base64
 import json
 import threading
@@ -74,7 +74,7 @@ class PreparationTests(HarnessTestCase):
         app = make_frontend(
             tokenizer,
             SimpleNamespace(status=lambda: {}),
-            "f4s",
+            "hy4",
             32768,
             2.0,
             2,
@@ -116,7 +116,7 @@ class PreparationTests(HarnessTestCase):
 
     def test_preparation_consumes_original_deadline_and_releases_slots(self):
         app = make_frontend(
-            FakeTokenizer(), None, "f4s", 128, 10, 1
+            FakeTokenizer(), None, "hy4", 128, 10, 1
         )
         for elapsed in (0.25, 5):
             clock = [100.0]
@@ -152,7 +152,7 @@ class PreparationTests(HarnessTestCase):
 
     def test_preparation_queue_respects_request_timeout(self):
         app = make_frontend(
-            FakeTokenizer(), None, "f4s", 128, 10, 1
+            FakeTokenizer(), None, "hy4", 128, 10, 1
         )
         app.tokenizer.templates.clear()
         app.preparation_slots.acquire()

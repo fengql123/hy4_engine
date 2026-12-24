@@ -1,4 +1,4 @@
-# Derived from Splash (Apache-2.0): server/dialects/anthropic.py at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+# Derived from Splash (Apache-2.0): server/dialects/anthropic.py at upstream commit d40c250f. Modified for the Hy4 engine.
 """Anthropic's Messages API: its routes, how its requests convert to Chat,
 its answers, a message or its server-sent events, and its error shape."""
 

@@ -37,7 +37,6 @@ kernel void NAME(device const T *x [[buffer(0)]], device U *y [[buffer(1)]], \
 }
 RMS(p1_rms_f32_f32,float,float)
 RMS(p1_rms_bf16_f32,bfloat,float)
-RMS(p1_rms_f32_bf16,float,bfloat)
 RMS(p1_rms_bf16_bf16,bfloat,bfloat)
 
 // A whole row fits in 24 SIMD groups. Repeat the same padded SIMD
@@ -226,34 +225,6 @@ kernel void p1_absorb(device const float *q [[buffer(0)]],device const bfloat *k
     if (!g.x && sg<2) y[HY4_LATENT+sg*32+lane]=q[HY4_NOPE_DIMS+sg*32+lane];
 }
 
-// Reuse each KV-B load across queries without changing any row's
-// lane ownership, FMA sequence or cross-lane reduction.
-kernel void p1_absorb8(device const float *q [[buffer(0)]],device const bfloat *kv [[buffer(1)]],
-                       device float *y [[buffer(2)]],constant Hy4AbsorbParams &p [[buffer(3)]],
-                       uint3 g [[threadgroup_position_in_grid]],uint sg [[simdgroup_index_in_threadgroup]],
-                       uint lane [[thread_index_in_simdgroup]]) {
-    uint head=g.y,row=8*g.z,col=g.x*64+16*sg+(lane%4)*4;
-    q+=row*p.q_stride+head*HY4_QUERY_HEAD;
-    kv+=head*HY4_KV_B_ROWS*HY4_LATENT;
-    y+=(row*p.heads+head)*HY4_Q_LATENT;
-    float4 v[8]={};
-    for (uint k=lane/4*4;k<HY4_NOPE_DIMS;k+=32) {
-        float4 w[4];
-        for (uint i=0;i<4;++i)
-            w[i]=float4(*reinterpret_cast<device const bfloat4 *>(kv+(k+i)*HY4_LATENT+col));
-        for (uint j=0;j<8;++j) {
-            auto x=*reinterpret_cast<device const float4 *>(q+j*p.q_stride+k);
-            for (uint i=0;i<4;++i) v[j]=fma(float4(x[i]),w[i],v[j]);
-        }
-    }
-    for (uint j=0;j<8;++j) {
-        for (ushort s=16;s>=4;s/=2) v[j]+=simd_shuffle_down(v[j],s);
-        auto dst=y+j*p.heads*HY4_Q_LATENT;
-        if (lane<4) *reinterpret_cast<device float4 *>(dst+col)=v[j];
-        if (!g.x && sg<2) dst[HY4_LATENT+sg*32+lane]=q[j*p.q_stride+HY4_NOPE_DIMS+sg*32+lane];
-    }
-}
-
 inline float4 p1_dot4(device const bfloat *matrix,device const float *x,uint width,uint lane) {
     float4 a=0;
     for (uint k=lane*4;k<width;k+=128) {
@@ -280,34 +251,6 @@ kernel void p1_expand(device const float *x [[buffer(0)]],device const bfloat *k
         for (uint r=0;r<4;++r) y[at+r]=v[r]*hy4Sigmoid(gate[at+r]);
     }
 }
-
-kernel void p1_expand4(device const float *x [[buffer(0)]],device const bfloat *kv [[buffer(1)]],
-                       device const float *gate [[buffer(2)]],device float *y [[buffer(3)]],
-                       constant Hy4ExpandParams &p [[buffer(4)]],uint3 g [[threadgroup_position_in_grid]],
-                       uint sg [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) {
-    uint head=g.y,row=4*g.z,col=16*g.x+sg*4;
-    kv+=(head*HY4_KV_B_ROWS+HY4_NOPE_DIMS+col)*HY4_LATENT;
-    x+=(row*p.heads+head)*HY4_LATENT;
-    float4 a[4]={};
-    for (uint k=lane*4;k<HY4_LATENT;k+=128) {
-        float4 v[4];
-        for (uint j=0;j<4;++j)
-            v[j]=*reinterpret_cast<device const float4 *>(x+j*p.heads*HY4_LATENT+k);
-        for (uint r=0;r<4;++r) {
-            auto w=float4(*reinterpret_cast<device const bfloat4 *>(kv+r*HY4_LATENT+k));
-            for (uint j=0;j<4;++j)
-                for (uint i=0;i<4;++i) a[j][r]=fma(w[i],v[j][i],a[j][r]);
-        }
-    }
-    for (uint j=0;j<4;++j) {
-        for (ushort s=16;s;s/=2) a[j]+=simd_shuffle_down(a[j],s);
-        if (!lane) {
-            uint at=(row+j)*p.gate_stride+head*HY4_VALUE_DIMS+col;
-            for (uint r=0;r<4;++r) y[at+r]=a[j][r]*hy4Sigmoid(gate[at+r]);
-        }
-    }
-}
-
 
 // Small batches share a BF16 KV-B load across queries. Retain each
 // column's K order and the same three cross-lane additions as p1_absorb.

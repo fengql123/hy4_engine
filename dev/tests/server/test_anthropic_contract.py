@@ -1,4 +1,4 @@
-# Derived from Splash (Apache-2.0): dev/tests/server/test_anthropic_contract.py at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+# Derived from Splash (Apache-2.0): dev/tests/server/test_anthropic_contract.py at upstream commit d40c250f. Modified for the Hy4 engine.
 import copy
 import json
 import unittest
@@ -38,7 +38,7 @@ FORMAT = {"type": "json_schema", "schema": SCHEMA}
 
 def request_body(**fields):
     return {
-        "model": "f4s",
+        "model": "hy4",
         "messages": [{"role": "user", "content": "hello"}],
         "max_tokens": 16,
         **fields,
@@ -757,7 +757,7 @@ class AnthropicAdapterTest(unittest.TestCase):
 
     def test_anthropic_thinking_off_is_not_reenabled_by_effort(self):
         tokenizer = TemplateTokenizer(reasoning_template())
-        app = make_frontend(tokenizer, None, "f4s", 128, 1, 2)
+        app = make_frontend(tokenizer, None, "hy4", 128, 1, 2)
         for thinking in (None, {"type": "disabled"}):
             body = anthropic_body(output_config={"effort": "high"})
             if thinking is not None:
@@ -1115,7 +1115,7 @@ class AnthropicHTTPContractTest(HarnessTestCase):
         runtime = FakeRuntime()
         harness = self.harness(runtime)
         body = {
-            "model": "f4s",
+            "model": "hy4",
             "input": "hello",
             "reasoning": {"effort": "none"},
         }
@@ -1146,13 +1146,9 @@ class AnthropicHTTPContractTest(HarnessTestCase):
 
     def test_all_adaptive_efforts_generate_and_count(self):
         harness = self.harness(FakeRuntime(*(Plan([[1, 2, 3]]) for _ in range(5))))
-        for effort, expected in (
-            ("low", "low"),
-            ("medium", "medium"),
-            ("high", "high"),
-            ("xhigh", "xhigh"),
-            ("max", "max"),
-        ):
+        # The Hy4 template has one enabled effort, shared by generation
+        # and counting at every supported adaptive level.
+        for effort in ("low", "medium", "high", "xhigh", "max"):
             with self.subTest(effort=effort):
                 body = request_body(
                     thinking={"type": "adaptive"}, output_config={"effort": effort}
@@ -1161,7 +1157,7 @@ class AnthropicHTTPContractTest(HarnessTestCase):
                     status, _, payload = harness.request("POST", path, body)
                     self.assertEqual(status, 200, payload)
                     self.assertEqual(
-                        harness.tokenizer.templates[-1][1]["reasoning_effort"], expected
+                        harness.tokenizer.templates[-1][1]["reasoning_effort"], "high"
                     )
 
     def test_invalid_efforts_reject_without_native_admission(self):
@@ -1665,7 +1661,7 @@ class AnthropicHTTPContractTest(HarnessTestCase):
         status, _, payload = harness.request(
             "POST",
             "/v1/chat/completions",
-            {"model": "f4s", "messages": [{"role": "user", "content": "hi"}]},
+            {"model": "hy4", "messages": [{"role": "user", "content": "hi"}]},
         )
         self.assertEqual(status, 200, payload)
         expected = json.loads(payload)["usage"]["completion_tokens_details"][

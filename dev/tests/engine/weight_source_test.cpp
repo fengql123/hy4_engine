@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): dev/tests/engine/weight_source_test.cpp at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+// Derived from Splash (Apache-2.0): dev/tests/engine/weight_source_test.cpp at upstream commit d40c250f. Modified for the Hy4 engine.
 // A weight source reads the file it opened for as long as the model is loaded:
 // a write to that file fails the next image written from it, while a new
 // file at its path changes nothing. Its failures name it.

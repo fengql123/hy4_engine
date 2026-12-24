@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): dev/tests/engine/EngineHarness.hpp at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+// Derived from Splash (Apache-2.0): dev/tests/engine/EngineHarness.hpp at upstream commit d40c250f. Modified for the Hy4 engine.
 #pragma once
 
 // An engine on the fake model with its cache, KV storage, optional tier and

@@ -1,4 +1,4 @@
-# Derived from Splash (Apache-2.0): server/connections.py at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+# Derived from Splash (Apache-2.0): server/connections.py at upstream commit d40c250f. Modified for the Hy4 engine.
 """HTTP ingress bounds: the connections the server serves at once and the
 threads that serve them, the requests and request body bytes it admits, and
 the closing of the connections it answers."""

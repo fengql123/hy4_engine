@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): runtime/model/Model.hpp at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+// Derived from Splash (Apache-2.0): runtime/model/Model.hpp at upstream commit d40c250f. Modified for the Hy4 engine.
 #pragma once
 
 #include "metal/abi/ExecutionGeometry.h"
@@ -694,13 +694,8 @@ struct ExecutionLimits final {
   static constexpr uint32_t defaultLanes = SPLASH_DEFAULT_LANES;
   // The startup runway of a runtime of `lanes` lanes in extents of
   // `extentPages` pages: the whole extents that hold warmupKvPages, and 16
-  // pages a lane past the default's four. A start measures each lane count's
-  // decode steps on it from page 5 (Runtime::measureDecodeSteps), a lane
-  // taking StepCosts::lanePages of its table's points: 8 pages for the 14
-  // points of a MoE target's table, the most today, so four lanes take 37 of
-  // the 64 pages and eight 69 of 128. 16 pages a lane hold tables of up to
-  // 28 points (StepCosts::requireRunway refuses more) and keep eight lanes'
-  // runway to 128 pages: one extent where extents are 128 pages or more.
+  // pages a lane past the default's four, which keeps eight lanes' runway to
+  // 128 pages: one extent where extents are 128 pages or more.
   [[nodiscard]] static constexpr uint32_t runwayPages(uint32_t extentPages, uint32_t lanes) noexcept {
     const uint32_t pages = warmupKvPages * (lanes > defaultLanes ? lanes : defaultLanes) / defaultLanes;
     return (pages + extentPages - 1) / extentPages * extentPages;

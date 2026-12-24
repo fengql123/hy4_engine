@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): dev/tests/engine/kv_page_tier_host_test.cpp at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+// Derived from Splash (Apache-2.0): dev/tests/engine/kv_page_tier_host_test.cpp at upstream commit d40c250f. Modified for the Hy4 engine.
 // The KV tier over host-memory pages (engine::BasicKvPageTier) for the sanitizers: round trips,
 // failed restores and teardown with transfers in flight. kv_page_tier_test covers the GPU side.
 #include "HostKvPages.hpp"

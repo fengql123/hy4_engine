@@ -1,4 +1,4 @@
-# Derived from Splash (Apache-2.0): dev/tests/server/test_structured_tools.py at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+# Derived from Splash (Apache-2.0): dev/tests/server/test_structured_tools.py at upstream commit d40c250f. Modified for the Hy4 engine.
 import json
 import unittest
 from contextlib import nullcontext
@@ -801,7 +801,7 @@ class StructuredToolGrammarTest(unittest.TestCase):
             FakeRuntime(), tokenizer, lambda _record: None
         )
         self.addCleanup(backend.close)
-        app = make_frontend(tokenizer, backend, "f4s", 128, 1, 2)
+        app = make_frontend(tokenizer, backend, "hy4", 128, 1, 2)
         tools = [
             {"type": "function", "function": {"name": "f"}},
             {"type": "function", "function": {"name": "g"}},

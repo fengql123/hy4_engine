@@ -13,7 +13,7 @@ from server.dialects import anthropic, openai
 from server.errors import APIError
 
 
-class F4sTests(unittest.TestCase):
+class Hy4Tests(unittest.TestCase):
     def test_only_installed_weight(self):
         for args in (["elsewhere"], ["--served-model-name", "alias"], ["--draft", "x"]):
             with self.subTest(args=args), contextlib.redirect_stderr(io.StringIO()):
@@ -37,9 +37,9 @@ class F4sTests(unittest.TestCase):
         self.assertEqual(native_peer.ClientFrameReader().feed(data)[0][0], hints)
 
     def test_dialect_routes_without_socket(self):
-        app = make_frontend(FakeTokenizer(), None, "f4s", 128, 1, 2)
+        app = make_frontend(FakeTokenizer(), None, "hy4", 128, 1, 2)
         exchange = SimpleNamespace(app=app)
-        self.assertEqual(app.model_names, ("f4s",))
+        self.assertEqual(app.model_names, ("hy4",))
         messages = [{"role": "user", "content": "hello"}]
         for path, module, prompt in (
             ("/v1/completions", openai, {"prompt": "hello"}),
@@ -48,7 +48,7 @@ class F4sTests(unittest.TestCase):
         ):
             handler = server.ROUTES["POST", path].handler
             for stream in (True, False):
-                body = dict(prompt, model="f4s", max_tokens=4, stream=stream)
+                body = dict(prompt, model="hy4", max_tokens=4, stream=stream)
                 with self.subTest(path=path, stream=stream):
                     job, reply = handler(exchange, body, FOREVER)
                     self.assertEqual(job.max_new_tokens, 4)

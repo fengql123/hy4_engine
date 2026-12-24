@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): dev/tests/engine/native_loop_wire_test.cpp at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+// Derived from Splash (Apache-2.0): dev/tests/engine/native_loop_wire_test.cpp at upstream commit d40c250f. Modified for the Hy4 engine.
 #include "AllocationFailure.hpp"
 #include "LoopFixture.hpp"
 #include "ProtocolPeer.hpp"
@@ -839,7 +839,7 @@ void testAnnounceReadySendsTheReadyItIsGiven() {
 void testImageRequestBeyondAttachmentStaysRequestScoped() {
   // The image below has 64 patches.
   const std::pair<uint32_t, std::string_view> cases[] = {
-      {0, "F4s expects text input"},
+      {0, "Hy4 expects text input"},
       {32, "image has more patches than the server's pixel cap allows"}};
   for (const auto &[maxImagePatches, expected] : cases) {
     engine::NativeLoopConfig config;

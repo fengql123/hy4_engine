@@ -1,4 +1,4 @@
-# Derived from Splash (Apache-2.0): dev/tests/tool_output.py at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+# Derived from Splash (Apache-2.0): dev/tests/tool_output.py at upstream commit d40c250f. Modified for the Hy4 engine.
 """Tool-call grammars and output as a request produces them, for tests."""
 
 from server import output, tool_schema

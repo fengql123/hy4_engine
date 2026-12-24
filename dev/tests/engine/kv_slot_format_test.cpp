@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): dev/tests/engine/kv_slot_format_test.cpp at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+// Derived from Splash (Apache-2.0): dev/tests/engine/kv_slot_format_test.cpp at upstream commit d40c250f. Modified for the Hy4 engine.
 // How a KV page sits in its tier slot (kv::SlotFormat): a layout that cannot
 // spill keeps its spans' order; a spillable one stores its index, then one
 // record per layer and block at the pitch rule's pitch, so that each record is

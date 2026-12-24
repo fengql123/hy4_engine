@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): runtime/engine/Scheduler.hpp at upstream commit d40c250f. Unchanged.
+// Derived from Splash (Apache-2.0): runtime/engine/Scheduler.hpp at upstream commit d40c250f. Modified for the Hy4 engine.
 #pragma once
 
 #include "engine/Types.hpp"
@@ -389,7 +389,6 @@ private:
   // commands' wall time, and the time the next prefill unit waited for
   // decoders whose memory lands (waited), have worked it off.
   double decodeDebtMilliseconds_ = 0.0;
-  static bool decodeCredit() noexcept;
   // When the next prefill unit's wait for decoders whose memory lands ends at
   // the latest: the end of the last prefill unit and the time it took, at
   // most the decode gap target (complete). A time, set as that unit ends, so

@@ -1,4 +1,4 @@
-# Derived from Splash (Apache-2.0): dev/tests/server/test_judgments.py at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+# Derived from Splash (Apache-2.0): dev/tests/server/test_judgments.py at upstream commit d40c250f. Modified for the Hy4 engine.
 import hashlib
 import http.client
 import json
@@ -240,7 +240,7 @@ class JudgmentTests(HarnessTestCase):
                     "POST",
                     "/v1/systemone",
                     {
-                        "model": "f4s",
+                        "model": "hy4",
                         "state": "half an emoji: \ud83d",
                         "questions": {
                             "q": {
@@ -290,7 +290,7 @@ class JudgmentTests(HarnessTestCase):
         clock = [100.0]
         tokenizer = BoundaryCountingTokenizer(clock, 0.5)
         app = tokenizer.serving(
-            make_frontend(tokenizer, None, "f4s", 8192, 10, 2)
+            make_frontend(tokenizer, None, "hy4", 8192, 10, 2)
         )
         body = judgment_body(
             options=[
@@ -316,7 +316,7 @@ class JudgmentTests(HarnessTestCase):
     def test_client_disconnect_stops_the_slot_boundary_pass(self):
         tokenizer = BoundaryCountingTokenizer()
         app = tokenizer.serving(
-            make_frontend(tokenizer, None, "f4s", 8192, 10, 2)
+            make_frontend(tokenizer, None, "hy4", 8192, 10, 2)
         )
         body = judgment_body(
             options=[
@@ -337,7 +337,7 @@ class JudgmentTests(HarnessTestCase):
     def test_judgment_context_budget_precedes_the_slot_boundary_pass(self):
         tokenizer = BoundaryCountingTokenizer()
         app = tokenizer.serving(
-            make_frontend(tokenizer, None, "f4s", 8, 10, 2)
+            make_frontend(tokenizer, None, "hy4", 8, 10, 2)
         )
         with self.assertRaises(api.APIError) as error:
             scoring.prepare_judgment(
@@ -372,7 +372,7 @@ class JudgmentTests(HarnessTestCase):
                     "POST",
                     "/v1/systemone",
                     {
-                        "model": "f4s",
+                        "model": "hy4",
                         "state": {},
                         "questions": {
                             "valid": {"type": "noul", "criteria": {}},
@@ -396,7 +396,7 @@ class JudgmentTests(HarnessTestCase):
             "POST",
             "/v1/systemone",
             {
-                "model": "f4s",
+                "model": "hy4",
                 "state": [],
                 "questions": {
                     "choice": {"type": "choice", "criteria": {"only": None}},
@@ -429,7 +429,7 @@ class JudgmentTests(HarnessTestCase):
             "POST",
             "/v1/systemone",
             {
-                "model": "f4s",
+                "model": "hy4",
                 "state": "Some evidence",
                 "questions": {"supported": {"type": "noul"}},
             },
@@ -456,7 +456,7 @@ class JudgmentTests(HarnessTestCase):
             "POST",
             "/v1/systemone",
             {
-                "model": "f4s",
+                "model": "hy4",
                 "state": "Some evidence",
                 "questions": {
                     "first": {"type": "noul", "criteria": {}},
@@ -474,7 +474,7 @@ class JudgmentTests(HarnessTestCase):
         runtime = FakeRuntime(Plan(logits=(1.0, 0.0)), Plan(logits=(1.0, 0.0)))
         harness = self.harness(runtime, tokenizer=CharTokenizer(), max_context=8192)
         body = {
-            "model": "f4s",
+            "model": "hy4",
             "state": "Some evidence",
             "questions": {"first": {"type": "noul", "criteria": {}}},
         }
@@ -505,7 +505,7 @@ class JudgmentTests(HarnessTestCase):
         status, _, payload = harness.request(
             "POST",
             "/v1/systemone",
-            {"model": "f4s", "state": [], "questions": fitting},
+            {"model": "hy4", "state": [], "questions": fitting},
         )
         self.assertEqual(status, 200, payload)
         self.assertEqual(
@@ -515,7 +515,7 @@ class JudgmentTests(HarnessTestCase):
             "POST",
             "/v1/systemone",
             {
-                "model": "f4s",
+                "model": "hy4",
                 "state": [],
                 "questions": {**fitting, "extra": {"type": "noul"}},
             },
@@ -540,7 +540,7 @@ class JudgmentTests(HarnessTestCase):
             "POST",
             "/v1/systemone",
             {
-                "model": "f4s",
+                "model": "hy4",
                 "state": "evidence",
                 "questions": {"a": {"type": "noul"}, "b": {"type": "noul"}},
             },

@@ -1,4 +1,4 @@
-# Derived from Splash (Apache-2.0): dev/tests/server/test_output_validation.py at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+# Derived from Splash (Apache-2.0): dev/tests/server/test_output_validation.py at upstream commit d40c250f. Modified for the Hy4 engine.
 import json
 import unittest
 from itertools import product
@@ -101,7 +101,7 @@ class OutputValidationTests(unittest.TestCase):
                     FakeRuntime(Plan([[10]]), Plan([[10]])),
                     constraint_factory=FakeConstraintFactory(),
                 )
-                body = {"model": "f4s", "stream": stream}
+                body = {"model": "hy4", "stream": stream}
                 if path == "/v1/responses":
                     body.update(
                         input="hello",

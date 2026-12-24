@@ -1,4 +1,4 @@
-# Derived from Splash (Apache-2.0): dev/tests/server/test_stream_keepalive.py at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+# Derived from Splash (Apache-2.0): dev/tests/server/test_stream_keepalive.py at upstream commit d40c250f. Modified for the Hy4 engine.
 import io
 import json
 import unittest
@@ -72,7 +72,7 @@ class StreamKeepaliveTests(HarnessTestCase):
             ),
             (
                 "/v1/completions",
-                {"model": "f4s", "prompt": "hello", **usage},
+                {"model": "hy4", "prompt": "hello", **usage},
                 "text",
                 "",
             ),
@@ -150,7 +150,7 @@ class StreamKeepaliveTests(HarnessTestCase):
         handler.send_header = mock.Mock()
         handler.end_headers = mock.Mock()
         app = SimpleNamespace(
-            response_model="f4s",
+            response_model="hy4",
             backend=SimpleNamespace(cancel=mock.Mock()),
         )
         handler.server = SimpleNamespace(app=app)

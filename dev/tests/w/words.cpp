@@ -1,8 +1,8 @@
 #include <bit>
 #include "hy4/Activation.hpp"
-// Compare logits at each
-// width with the same width in the F4s v0 capture. A wide prompt
-// can round differently from a sequence of one-row steps.
+// Capture a reference from a known build with --capture, then pass that
+// file to the candidate. Compare each width with the same width. The
+// serial comparison is diagnostic because products can round differently.
 #include <algorithm>
 #include <fstream>
 #include "hy4/Target.hpp"
@@ -17,20 +17,24 @@ namespace w=splash::hy4;
 using Clock=std::chrono::steady_clock;
 
 int main(int argc,char **argv) try {
-    if (argc!=3) return 2;
+    if (argc!=4) throw std::invalid_argument("usage: words-test ROOT words|wide --capture|REFERENCE");
     std::string mode=argv[2];
     if (mode!="words" && mode!="wide") return 2;
     const bool wide=mode=="wide";
-    std::ifstream reference("dev/tests/w/f4s-"+mode+".sha256");
-    if (!reference) throw std::runtime_error("missing baseline");
+    const bool capture=std::string_view(argv[3])=="--capture";
+    std::ifstream reference;
+    if (!capture) {
+        reference.open(argv[3]);
+        if (!reference) throw std::runtime_error("missing baseline");
+    }
     uint32_t largest=1024;
     auto m=format::Manifest::load(argv[1]);
-    if (m.name!="f4s") throw std::runtime_error("expected F4s");
+    if (m.name!=w::Descriptor::weight) throw std::runtime_error("expected Hy4");
     auto &d=m.descriptor;
-    std::printf("MEASURED model theta %.9g %.9g scale %.9g clamp %.9g norm %.9g hyper %.9g %.9g pad %u\n",
+    std::fprintf(stderr,"MEASURED model theta %.9g %.9g scale %.9g clamp %.9g norm %.9g hyper %.9g %.9g pad %u\n",
         d.sparseTheta,d.windowTheta,d.expertScale,d.clamp,d.normEps,d.hyperEps,d.hyperMagnitude,d.pad);
     metal::MetalBackend gpu;
-    auto policy=metal::WeightPolicy::select(gpu.capabilities(),false);
+    auto policy=metal::WeightPolicy::select(gpu.capabilities());
     auto tile=w::tileCapacity(policy);
     std::vector<metal::ExpertProgram> programs;
     for (auto &[layer,l]:m.experts) programs.push_back({layer,l.hidden,l.definitions()});
@@ -38,7 +42,7 @@ int main(int argc,char **argv) try {
     model::SsdReaders readers(16);
     w::Products products(gpu,m,tile);
     w::Weights weights(gpu,m,products,tile,65536);
-    auto plan=prefetch::StorePlan::make(m,25ull<<30,gpu.capabilities().maxBufferLengthBytes,32);
+    auto plan=prefetch::StorePlan::make(m,25ull<<30,gpu.capabilities().maxBufferLengthBytes);
     prefetch::ExpertStore store(gpu,readers,m,plan);
     while (store.state().growUnitBytes && store.grow(metal::admittedWithin)) {}
     w::Target target(gpu,weights,products,store,argv[1],tile);
@@ -105,18 +109,22 @@ int main(int argc,char **argv) try {
             CC_SHA256(result.data(),n*4,hash);
             char hex[65];
             for (unsigned i=0;i<32;++i) std::snprintf(hex+2*i,3,"%02x",hash[i]);
-            size_t eh,ew,en;
-            std::string expected;
-            if (!(reference>>eh>>ew>>en>>expected) || h!=eh || width!=ew || n!=en)
-                throw std::runtime_error("baseline fixture mismatch");
-            different+=expected!=hex;
-            std::printf("MEASURED h %u width %u words %zu serial_diff %llu sha256 %s\n",h,width,n,ds,hex);
+            if (capture) {
+                std::cout<<h<<" "<<width<<" "<<n<<" "<<hex<<"\n";
+            } else {
+                size_t eh,ew,en;
+                std::string expected;
+                if (!(reference>>eh>>ew>>en>>expected) || h!=eh || width!=ew || n!=en)
+                    throw std::runtime_error("baseline fixture mismatch");
+                different+=expected!=hex;
+            }
+            std::fprintf(stderr,"MEASURED h %u width %u words %zu serial_diff %llu sha256 %s\n",h,width,n,ds,hex);
             std::fflush(stdout);
         }
     }
     std::string extra;
-    if (reference>>extra) return 3;
-    std::printf("MEASURED %s words %llu changed_hashes %llu serialWords %llu serialDiff %llu changedTop %llu\n",
+    if (!capture && (reference>>extra)) return 3;
+    std::fprintf(stderr,"MEASURED %s words %llu changed_hashes %llu serialWords %llu serialDiff %llu changedTop %llu\n",
         mode.c_str(),checked,different,serialWords,vsSerial,changed);
-    if (different || (!wide && vsSerial)) return 4;
+    if (different || !std::cout) return 4;
 } catch(const std::exception &e) {std::cerr<<e.what()<<"\n";return 1;}

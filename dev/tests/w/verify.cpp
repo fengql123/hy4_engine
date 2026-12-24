@@ -13,7 +13,7 @@ int main(int argc,char **argv) try {
     bool streamed=argc>3 && std::string_view(argv[3])=="probe";
     if (!prompts || prompts>1024 || !count || count>1024) throw std::invalid_argument("verification length");
     const char *root=std::getenv("HY4_TEST_ROOT");
-    if (!root) root="build/candidates/f4s";
+    if (!root) root="build/candidates/hy4";
     auto m=format::Manifest::load(root);
     metal::MetalBackend gpu;
     auto &d=m.descriptor;
@@ -21,10 +21,10 @@ int main(int argc,char **argv) try {
     for (auto &[i,l]:m.experts) programs.push_back({i,l.hidden,l.definitions()});
     gpu.installWeightPrograms(programs);
     model::SsdReaders readers(16);
-    auto tile=w::tileCapacity(metal::WeightPolicy::select(gpu.capabilities(),false));
+    auto tile=w::tileCapacity(metal::WeightPolicy::select(gpu.capabilities()));
     w::Products products(gpu,m,tile);
     w::Weights weights(gpu,m,products,tile,65536);
-    auto plan=prefetch::StorePlan::make(m,22ull<<30,gpu.capabilities().maxBufferLengthBytes,32);
+    auto plan=prefetch::StorePlan::make(m,22ull<<30,gpu.capabilities().maxBufferLengthBytes);
     prefetch::ExpertStore store(gpu,readers,m,plan);
     while (store.state().growUnitBytes && store.grow(metal::admittedWithin)) {}
     w::Target target(gpu,weights,products,store,streamed?"build/probe":root,tile,streamed);

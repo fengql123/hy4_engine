@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): dev/tests/engine/engine_release_property_test.cpp at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+// Derived from Splash (Apache-2.0): dev/tests/engine/engine_release_property_test.cpp at upstream commit d40c250f. Modified for the Hy4 engine.
 // What a claim counts of the Spill lanes' releases before it takes any (MemoryLedger's bound), held against what
 // their takes free, the Index runway and the starts placed Resident on that count, over random conversation trees
 // of Spill lanes at the memory wall; and the cases those runs reduce to.

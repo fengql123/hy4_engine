@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): dev/tests/engine/engine_spill_test.cpp at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+// Derived from Splash (Apache-2.0): dev/tests/engine/engine_spill_test.cpp at upstream commit d40c250f. Modified for the Hy4 engine.
 #include "EngineTestSupport.hpp"
 #include "FakeElasticPool.hpp"
 #include "MemoryPasses.hpp"
@@ -4338,9 +4338,28 @@ void testPreemptedSpillPrefillResumesFromItsDurablePrefix() {
           "a request failed");
 }
 
-// Placement counts no expert store unit: 17 Full pages in 1,000 bytes of room spill, though a
-// 2,000-byte unit above the store's floor would hold them.
-void testPlacementCountsNoExpertStore() {
+// Placement may count expert units above the floor. The 20 projected
+// pages need more than the free 1,500 bytes and fit with one such unit.
+void testPlacementRespectsExpertStoreFloor() {
+  for (uint32_t floor : {0u, 1u}) {
+    Spilling governed(Spilling::Governed{}, 1024, false);
+    test::FakeElasticPool experts("experts", governed.host.memory, 2'000, floor, 1, 1, 1);
+    static_cast<void>(governed.host.governor.ledger().addPool(experts));
+    governed.limit(governed.held() + 1'500);
+    governed.engine.submit(Spilling::prompt(1, 1, 9, 10 * KvCache::pageTokens));
+    governed.runUntil([&] { return !governed.events.startIds.empty(); }, "the prompt did not start");
+    const SpillRequestsSnapshot placed = governed.engine.snapshot().spill;
+    require(placed.resident == 1 - floor && placed.spill == floor,
+            floor ? "placement counted an expert unit at its floor" : "placement missed a releasable expert unit");
+    require(!floor || !experts.shrinks, "placement released a protected unit");
+    governed.limit(Spilling::kGovernedLimitBytes);
+    governed.runUntilIdle();
+    require(governed.events.failedCount == 0 && governed.events.completedCount == 1, "request failed after placement");
+  }
+}
+
+// With sustained pressure the actual resident prefill must release the unit.
+void testResidentStartShedsReleasableExperts() {
   Spilling governed(Spilling::Governed{}, 1024, false);
   test::FakeElasticPool experts("experts", governed.host.memory, 2'000, 0, 1, 1, 1);
   static_cast<void>(governed.host.governor.ledger().addPool(experts));
@@ -4348,8 +4367,9 @@ void testPlacementCountsNoExpertStore() {
   governed.engine.submit(Spilling::prompt(1, 1, 16, 1));
   governed.runUntilIdle();
   const SpillRequestsSnapshot placed = governed.engine.snapshot().spill;
-  require(placed.resident == 0 && placed.spill == 1 && governed.events.failedCount == 0,
-          "a prompt whose Resident KV only the expert store made room for started Resident");
+  require(placed.resident == 1 && placed.spill == 0 && experts.shrinks && governed.events.completedCount == 1 &&
+              !governed.events.failedCount,
+          "a resident start did not reclaim the expert unit under pressure");
 }
 
 // A prompt whose Spill footprint is no smaller than its Resident one starts Resident.
@@ -4630,7 +4650,8 @@ void testPlacementCountsTheChainItRestoresInMemory() {
 
 std::span<const test::TestCase> spillTests() {
   static constexpr test::TestCase kTests[] = {
-      {"testPlacementCountsNoExpertStore", testPlacementCountsNoExpertStore},
+      {"testPlacementRespectsExpertStoreFloor", testPlacementRespectsExpertStoreFloor},
+      {"testResidentStartShedsReleasableExperts", testResidentStartShedsReleasableExperts},
       {"testPlacementNeverSpillsWhenSpillTakesMore", testPlacementNeverSpillsWhenSpillTakesMore},
       {"testPlacementCountsTheHotFloorIdleExtentsWouldHold", testPlacementCountsTheHotFloorIdleExtentsWouldHold},
       {"testAnAdmissionPlacesTheNextCandidateAgain", testAnAdmissionPlacesTheNextCandidateAgain},

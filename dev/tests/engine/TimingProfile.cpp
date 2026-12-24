@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): dev/tests/engine/TimingProfile.cpp at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+// Derived from Splash (Apache-2.0): dev/tests/engine/TimingProfile.cpp at upstream commit d40c250f. Modified for the Hy4 engine.
 // The fitted profiles and the records they are fitted to. Every number is a
 // measurement or a fit to measurements, with its source beside it; the fits
 // are least squares over the model prefillTimes() computes (relative wall

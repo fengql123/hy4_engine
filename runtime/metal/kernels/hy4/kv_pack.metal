@@ -285,13 +285,21 @@ kernel void hy4_kv_need(HY4_LANE_PAGE_TABLES, device const Hy4RowInfo *rows [[bu
                         uint tid [[thread_index_in_threadgroup]]) {
   threadgroup atomic_uint seen[kNeedWords];
   threadgroup uint before[kNeedWords];
-  threadgroup uint total[kNeedThreads];
+  threadgroup uint total[kNeedThreads / 32];
   const SplashLaneRows mine = lanes[lane];
   if (lane >= p.lanes || mine.first + mine.rows > p.rows) return;
   device const SplashKvPage *table =
       SPLASH_LANE_BINDING(lane, table0, table1, table2, table3, table4, table5, table6, table7);
   device uint *list = todo + ulong(lane) * (p.capacity + 1);
-  for (uint w = tid; w < kNeedWords; w += kNeedThreads) atomic_store_explicit(seen + w, 0u, memory_order_relaxed);
+  // Histories grow within a target lane and stay constant in a draft block.
+  if (!mine.rows) {
+    if (!tid) list[0] = 0;
+    return;
+  }
+  const uint history = rows[mine.first + mine.rows - 1].history;
+  constexpr uint tokensPerWord = 32 * HY4_INDEX_GROUP;
+  const uint words = min(kNeedWords, (history + tokensPerWord - 1) / tokensPerWord);
+  for (uint w = tid; w < words; w += kNeedThreads) atomic_store_explicit(seen + w, 0u, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const uint entries = mine.rows * HY4_INDEX_LIST;
   for (uint i = tid; i < entries; i += kNeedThreads) {
@@ -302,18 +310,20 @@ kernel void hy4_kv_need(HY4_LANE_PAGE_TABLES, device const Hy4RowInfo *rows [[bu
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   // Each word's rank: the groups in the words before it.
-  constexpr uint kWords = kNeedWords / kNeedThreads;
+  const uint wordsPerThread = (words + kNeedThreads - 1) / kNeedThreads;
+  const uint count = min(wordsPerThread, words - min(words, tid * wordsPerThread));
   uint own = 0;
-  for (uint k = 0; k < kWords; ++k) {
-    before[tid * kWords + k] = own;
-    own += popcount(atomic_load_explicit(seen + tid * kWords + k, memory_order_relaxed));
+  for (uint k = 0; k < count; ++k) {
+    before[tid * wordsPerThread + k] = own;
+    own += popcount(atomic_load_explicit(seen + tid * wordsPerThread + k, memory_order_relaxed));
   }
-  total[tid] = own;
+  const uint inclusive = simd_prefix_inclusive_sum(own);
+  if (tid % 32 == 31) total[tid / 32] = inclusive;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  uint base = 0;
-  for (uint t = 0; t < tid; ++t) base += total[t];
-  for (uint k = 0; k < kWords; ++k) {
-    const uint w = tid * kWords + k;
+  uint base = inclusive - own;
+  for (uint t = 0; t < tid / 32; ++t) base += total[t];
+  for (uint k = 0; k < count; ++k) {
+    const uint w = tid * wordsPerThread + k;
     before[w] += base;
     uint n = before[w];
     for (uint bits = atomic_load_explicit(seen + w, memory_order_relaxed); bits; bits &= bits - 1, ++n)
@@ -334,7 +344,7 @@ kernel void hy4_kv_need(HY4_LANE_PAGE_TABLES, device const Hy4RowInfo *rows [[bu
   }
 }
 
-// Threadgroups (32 listed groups each, a lane) of 128 threads, a token each. A packed page is whole and older than the
+// Threadgroups (32 listed groups each, a lane) of 512 threads, four per token. A packed page is whole and older than the
 // window: every token of it is there.
 kernel void hy4_kv_gather(HY4_LANE_PAGE_TABLES, device const uint *todo [[buffer(8)]],
                           device uchar *scratch [[buffer(9)]], constant Hy4KvGatherParams &p [[buffer(10)]],
@@ -342,21 +352,23 @@ kernel void hy4_kv_gather(HY4_LANE_PAGE_TABLES, device const uint *todo [[buffer
   const uint lane = group.y;
   if (lane >= p.lanes) return;
   device const uint *list = todo + ulong(lane) * (p.capacity + 1);
-  const uint k = group.x * (kNeedThreads / HY4_INDEX_GROUP) + tid / HY4_INDEX_GROUP;
+  const uint token = tid / 4, part = tid % 4;
+  const uint k = group.x * (kNeedThreads / HY4_INDEX_GROUP) + token / HY4_INDEX_GROUP;
   if (k >= list[0]) return;
   device const SplashKvPage *table =
       SPLASH_LANE_BINDING(lane, table0, table1, table2, table3, table4, table5, table6, table7);
-  const uint slot = list[1 + k] * HY4_INDEX_GROUP + tid % HY4_INDEX_GROUP;
-  const uint at = (lane * p.capacity + k) * HY4_INDEX_GROUP + tid % HY4_INDEX_GROUP;
+  const uint slot = list[1 + k] * HY4_INDEX_GROUP + token % HY4_INDEX_GROUP;
+  const uint at = (lane * p.capacity + k) * HY4_INDEX_GROUP + token % HY4_INDEX_GROUP;
   if (at >= HY4_GATHER_TOKENS) return;
   const Hy4PackedToken t =
       hy4_packed_token(table[slot / SplashKvPageTokens], slot % SplashKvPageTokens, p.extent_pages, p.layer_offset);
   device uint4 *to = reinterpret_cast<device uint4 *>(scratch + ulong(at) * 2 * HY4_KV_SLOT);
-  for (uint c = 0; c < 18; ++c) {
+  for (uint c = part; c < 18; c += 4) {
     uint4 lo, hi;
     hy4_pack_chunk(t, c, lo, hi);
     to[2 * c] = lo;
     to[2 * c + 1] = hi;
   }
-  reinterpret_cast<device float2 *>(scratch + ulong(HY4_GATHER_TOKENS) * 2 * HY4_KV_SLOT)[at] = t.scales;
+  if (!part)
+    reinterpret_cast<device float2 *>(scratch + ulong(HY4_GATHER_TOKENS) * 2 * HY4_KV_SLOT)[at] = t.scales;
 }

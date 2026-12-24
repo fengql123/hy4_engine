@@ -1,8 +1,5 @@
-// The int8 KV write kernel template (hy4_core.metal), included twice: with the 8 per-lane page tables bound
-// (table1..table7 at 6..12, Splash's lane bindings) as kv_int8_t, and with the lanes' page tables in one address
-// table (HY4_LANE_TABLE: constant ulong lane_table[width] at 6) as kv_int8_lt. The includer defines
-// HY4_KV8_FN, HY4_KV8_LANE_ARGS (ending in a comma) and HY4_KV8_PICK(lane). Not guarded (included twice).
-template <bool Dequantised, bool Lanes = false>
+// The per-lane page tables use the eight Splash lane bindings.
+template <bool Lanes>
 kernel void HY4_KV8_FN(device const Hy4Act *latent [[buffer(0)]],
                                                  device const Hy4Act *rope_key [[buffer(1)]],
                                                  device const Hy4RowInfo *rows [[buffer(2)]],
@@ -47,20 +44,12 @@ kernel void HY4_KV8_FN(device const Hy4Act *latent [[buffer(0)]],
   for (uint g = 0; g < Groups; ++g) maximum = max(maximum, float2(maxima[g], maxima[Groups + g]));
   const char kc = hy4_int8_code(key, maximum.x), vc = hy4_int8_code(value, roped ? maximum.y : maximum.x);
   const float ks = maximum.x == 0.0f ? 0.0f : maximum.x / 127.0f, vs = maximum.y == 0.0f ? 0.0f : maximum.y / 127.0f;
-  if constexpr (Dequantised) {
-    // Benchmark-only check (HY4_KV_QDQ=1 on BF16 pages): the INT8 format's values q x s, stored as BF16.
-    const SplashKvAddressing<1, HY4_KV_SLOT, bfloat> kv(SplashKvLayer{p.extent_pages, p.layer_offset}, 0);
-    const SplashKvPageTensors<bfloat> page = kv.page(table[slot / SplashKvPageTokens]);
-    page.keys[token * HY4_KV_SLOT + d] = bfloat(float(kc) * ks);
-    page.values[token * HY4_KV_SLOT + d] = bfloat(float(vc) * (roped ? vs : ks));
-  } else {
-    const SplashKvAddressing<1, HY4_KV_SLOT, int8_t> kv(SplashKvLayer{p.extent_pages, p.layer_offset}, 0);
-    const SplashKvPageTensors<int8_t> page = kv.page(table[slot / SplashKvPageTokens]);
-    page.keys[token * HY4_KV_SLOT + d] = kc;
-    page.values[token * HY4_KV_SLOT + d] = vc;
-    if (d == 0) {
-      page.key_scales[token] = ks;
-      page.value_scales[token] = vs;
-    }
+  const SplashKvAddressing<1, HY4_KV_SLOT, int8_t> kv(SplashKvLayer{p.extent_pages, p.layer_offset}, 0);
+  const SplashKvPageTensors<int8_t> page = kv.page(table[slot / SplashKvPageTokens]);
+  page.keys[token * HY4_KV_SLOT + d] = kc;
+  page.values[token * HY4_KV_SLOT + d] = vc;
+  if (d == 0) {
+    page.key_scales[token] = ks;
+    page.value_scales[token] = vs;
   }
 }

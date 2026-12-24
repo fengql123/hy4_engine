@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): dev/benchmarks/backend_benchmark.mm at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+// Derived from Splash (Apache-2.0): dev/benchmarks/backend_benchmark.mm at upstream commit d40c250f. Modified for the Hy4 engine.
 // Splash backend benchmark, sharing the production Hy4 bootstrap.
 // Only hashes, lengths and timing counters leave a request.
 #import <Foundation/Foundation.h>
@@ -9,8 +9,6 @@
 #include "hy4/Activation.hpp"
 #include "PrefillWork.hpp"
 #include "SavedPrefix.hpp"
-#include "ReadLedger.hpp"
-#include "RowSweep.hpp"
 #include <CommonCrypto/CommonDigest.h>
 #include <algorithm>
 #include <iterator>
@@ -30,6 +28,7 @@
 #include <numeric>
 #include <optional>
 #include <stdexcept>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -41,6 +40,8 @@ namespace splash::benchmark {
 namespace profile {
 void reset(metal::MetalBackend &);
 void finish(metal::MetalBackend &);
+void takeRows(metal::MetalBackend &, uint32_t);
+void printRows();
 }
 using Clock = std::chrono::steady_clock;
 
@@ -328,7 +329,7 @@ struct PublicText {
     tokens=read(history);
     if (!std::equal(tokens.begin(),tokens.begin()+history,longest.begin()))
       throw std::runtime_error("public prefix mismatch");
-    directory=std::filesystem::current_path()/"build"/("public-f4s-r6-"+key+(splash::hy4::kvInt8()?"-int8":""));
+    directory=std::filesystem::current_path()/"build"/("public-hy4-r6-"+key+"-int8");
     std::printf("MEASURED public index %d history %u SHA256 %s\n",index,history,digest(tokens).c_str());
   }
 };
@@ -349,7 +350,7 @@ struct Session {
 
   const Observation &request(std::string_view label,std::span<const uint32_t> tokens,
                              uint32_t output,uint32_t width=1,uint64_t salt=0,
-                             uint32_t history=0,bool profileDecode=false,bool allowEnd=false) {
+                             uint32_t history=0,bool profileDecode=false) {
     if (!width || width>model::ExecutionLimits::maximumBatchWidth || !output)
       throw std::invalid_argument("invalid benchmark shape");
     const auto firstId=requestId;
@@ -372,7 +373,7 @@ struct Session {
       request.id=requestId++;
       request.prompt.assign(tokens.begin(),tokens.end());
       request.maxNewTokens=output;
-      if (!allowEnd) request.flags=RequestIgnoreEndOfSequence;
+      request.flags=RequestIgnoreEndOfSequence;
       if (serial) request.flags|=RequestSerial;
       request.cacheSalt.lo=salt;
       request.sampling.temperature=0.0F;
@@ -393,9 +394,12 @@ struct Session {
         profile::reset(gpu);
         profiling=true;
       }
-      if (batch.width!=width)
+      static const bool anyWidth=option("HY4_BENCH_ANYWIDTH","0")=="1";
+      if (batch.width!=width && !anyWidth)
         throw std::runtime_error("decode throughput batch used the wrong physical width");
       ++decodeBatches;
+      if (profiling && option("HY4_BENCH_ROWPROFILE","0")=="1")
+        profile::takeRows(gpu,batch.width+batch.draftedTokens);
       decodeOutputTokens+=batch.outputTokens;
       draftedTokens+=batch.draftedTokens;
       acceptedDraftTokens+=batch.acceptedDraftTokens;
@@ -408,17 +412,24 @@ struct Session {
     const auto schedulerAfter=engine.snapshot().scheduler;
     for (uint32_t i=1;i<=model::ExecutionLimits::maximumBatchWidth;++i) {
       auto delta=schedulerAfter.decodeBatchesByWidth[i-1]-schedulerBefore.decodeBatchesByWidth[i-1];
-      if (delta!=(i==width?decodeBatches:0))
+      if (delta!=(i==width?decodeBatches:0) && option("HY4_BENCH_ANYWIDTH","0")!="1")
         throw std::runtime_error("scheduler did not use the requested width");
     }
     const Observation &reference=events.get(firstId);
     for (auto id=firstId;id<requestId;++id) {
       const auto &observed=events.get(id);
       if (!observed.completed || !observed.failure.empty() || !observed.firstToken ||
-          observed.outputTokens.empty() || observed.outputTokens.size()>output ||
-          (!allowEnd && observed.outputTokens.size()!=output))
+          observed.outputTokens.size()!=output)
         throw std::runtime_error("short benchmark output "+observed.failure);
-      if (reference.outputTokens!=observed.outputTokens)
+      if (option("HY4_BENCH_LANEHASH","0")=="1") {  // per-lane hashes, no token printed
+        std::printf("MEASURED lane %llu SHA256 %s phash ",(unsigned long long)(id-firstId),digest(observed.outputTokens).c_str());
+        for (size_t k=0;k<observed.outputTokens.size();++k) {
+          uint64_t h=1469598103934665603ULL^(0x6b7638ull+k);
+          for (uint32_t shift=0;shift!=32;shift+=8) { h^=uint8_t(observed.outputTokens[k]>>shift); h*=1099511628211ULL; }
+          std::printf("%s%08x",k?",":"",unsigned(h^(h>>32)));
+        }
+        std::printf("\n");
+      } else if (reference.outputTokens!=observed.outputTokens)
         throw std::runtime_error("decode throughput lanes diverged");
     }
     const auto wall=milliseconds(ended)-milliseconds(began);
@@ -439,14 +450,14 @@ struct Session {
 };
 
 int run(EngineConfig config,Cache &cache,splash::hy4::Runtime &model,
-        prefetch::ExpertStore &store,metal::MetalBackend &gpu,MemoryGovernor &governor,
-        const format::Manifest &m,const std::function<void()> &reportPlan) {
-  if (m.name!="f4s") throw std::invalid_argument("expected F4s");
+        prefetch::ExpertStore &store,metal::MetalBackend &gpu,
+        const format::Manifest &m,const std::function<void(double)> &growAndReport) {
+  if (m.name!=splash::hy4::Descriptor::weight)
+    throw std::invalid_argument("expected the Hy4 manifest");
   Events events;
   Engine engine(config,cache,model,events);
   Driver driver(engine,events);
-  governor.growToTargets(milliseconds(Clock::now()),querySystemMemoryPressure().value_or(MemoryPressure::Normal));
-  reportPlan();
+  growAndReport(milliseconds(Clock::now()));
   std::cout<<"MEASURED parent "<<m.name<<" allocated "<<gpu.memoryStats().allocatedBytes
            <<" experts "<<store.state().currentBytes<<std::endl;
   const auto which=option("HY4_BENCH_SCENARIO","sustained");
@@ -458,12 +469,9 @@ int run(EngineConfig config,Cache &cache,splash::hy4::Runtime &model,
   const auto vocabulary=m.descriptor.vocabulary;
   const bool publicInput=option("HY4_BENCH_PUBLIC","0")=="1";
   if (publicInput) {
-    if (which!="chooser2" && which!="context")
+    if (which!="context" || history || option("HY4_BENCH_SEGMENT").empty())
       throw std::invalid_argument("invalid public input scenario");
-    if (option("HY4_BENCH_FIRST")!=option("HY4_BENCH_LAST") ||
-        (which=="context" && (history || option("HY4_BENCH_SEGMENT").empty())))
-      throw std::invalid_argument("invalid public input range");
-    session.text.load(std::stoi(option("HY4_BENCH_FIRST")),which=="context"?131072:history,vocabulary);
+    session.text.load(std::stoi(option("HY4_BENCH_FIRST")),131072,vocabulary);
   }
   auto path=option("HY4_BENCH_INPUT");
   NSData *input=[NSData dataWithContentsOfFile:[NSString stringWithUTF8String:path.c_str()]];
@@ -477,189 +485,12 @@ int run(EngineConfig config,Cache &cache,splash::hy4::Runtime &model,
   // Same full prompt warmup for both engines. A distinct salt prevents
   // its KV and state from satisfying any measured request.
   session.request("warm",prompt(model::ExecutionLimits::prefillTokenBudget,0x5741524d,vocabulary),1,1,1);
-  if (which=="encode") {
-    if (!session.serial) throw std::invalid_argument("expected serial decode");
-    std::vector<uint32_t> tokens(history);
-    for (uint32_t i=0;i<history;++i) tokens[i]=1+i%16;
-    tokens.insert(tokens.end(),question.begin(),question.end());
-    std::vector<uint32_t> reference;
-    const bool reverse=option("HY4_BENCH_REVERSE","0")=="1";
-    for (int arm=0;arm<4;++arm) {
-      model.setEncodeAhead((arm==1 || arm==2)!=reverse);
-      const auto label="enc"+std::to_string(arm);
-      const auto &result=session.request(label,tokens,output,1,session.requestId,history);
-      if (result.matchedTokens) throw std::runtime_error("unexpected cache reuse");
-      if (!arm) reference=result.outputTokens;
-      else if (reference!=result.outputTokens) throw std::runtime_error("overlap changed output");
-    }
-    reads::report();
-  } else if (which=="chooser" || which=="chooser2" || which=="window") {
-    if (session.serial) throw std::invalid_argument("incorrect chooser mode");
-    const auto first=std::stoi(option("HY4_BENCH_FIRST","-1"));
-    const auto last=std::stoi(option("HY4_BENCH_LAST","-1"));
-    if (first< -1 || last<first || last>=6) throw std::invalid_argument("invalid prompt range");
-    const bool windows=which=="window";
-    if (windows && (first<0 || (history!=32768 && history!=131072)))
-      throw std::invalid_argument("window comparison requires a long history and a transcript");
-    NSArray *natural=nil;
-    if (last>=0 && !publicInput) {
-      NSData *data=[NSData dataWithContentsOfFile:@"build/natural_A.json"];
-      natural=data?[NSJSONSerialization JSONObjectWithData:data options:0 error:nil]:nil;
-      if (natural.count!=6) throw std::invalid_argument("missing transcript fixtures");
-    }
-    for (int id=first;id<=last;++id) {
-      std::vector<uint32_t> tokens(history);
-      for (uint32_t i=0;i<history;++i) tokens[i]=1+i%16;
-      if (publicInput) tokens=session.text.tokens;
-      else if (id<0) tokens.insert(tokens.end(),question.begin(),question.end());
-      else for (NSNumber *token in natural[id]) {
-        if (token.unsignedIntValue>=vocabulary) throw std::invalid_argument("invalid fixture");
-        tokens.push_back(token.unsignedIntValue);
-      }
-      if (tokens.size()==history) throw std::invalid_argument("empty question");
-      if (which=="chooser2") {
-        chooserHistory=history;
-        if (unsetenv("HY4_DRAFT_WINDOW")) throw std::runtime_error("cannot clear forced window");
-        auto comparison=option("HY4_BENCH_ATTENTION");
-        if (!comparison.empty()) {
-          // Upper case verifies all five. Lower case selects v2, except
-          // j which measures the online price update with shared indices.
-          // o and c are shared-index v2 with the original or corrected
-          // drafter prices (HY4_INDEX_PRICES); an arm may repeat.
-          const std::string names="DdWwIijoc";
-          if ((option("HY4_BENCH_REVERSE","0")=="1") != (id>=0 && id%2))
-            std::reverse(comparison.begin(),comparison.end());
-          // An optional first request per prompt fills the expert store
-          // for that prompt. It is never reversed and never compared.
-          // Request tags stay unique: warm 900+label, repeat r label+100*r.
-          const auto warm=option("HY4_BENCH_WARM");
-          comparison.insert(0,warm);
-          std::array<unsigned,9> seen{};
-          for (size_t slot=0;slot<comparison.size();++slot) {
-            const char code=comparison[slot];
-            const auto arm=names.find(code);
-            if (arm==std::string::npos) throw std::invalid_argument("unknown draft attention arm");
-            const unsigned label=10+unsigned(arm);
-            const unsigned tag=slot<warm.size() ? 900+label : label+100*seen[arm]++;
-            verifyFive=code=='D' || code=='W' || code=='I';
-            shareIndex=arm>=4;
-            const char *setting=code=='j' ? "3" : verifyFive ? "0" : "2";
-            if (*shareIndex && option("HY4_DRAFT_INDEX_SHARE")!="1")
-              throw std::invalid_argument("index arm requires HY4_DRAFT_INDEX_SHARE=1");
-            draftSpan=arm/2==1 ? 512u : 0u;
-            if (*draftSpan && history==0 && tokens.size()+output>*draftSpan)
-              throw std::invalid_argument("unpriced long prompt");
-            const char *table=code=='o' ? "original" : code=='c' ? "corrected" : "refreshed";
-            if (setenv("HY4_ROW_CHOOSER",setting,1) ||
-                setenv("HY4_DRAFT_WINDOW",std::to_string(*draftSpan).c_str(),1) ||
-                setenv("HY4_INDEX_PRICES",table,1))
-              throw std::runtime_error("cannot set draft comparison");
-            std::printf("MEASURED index_prices prompt %d arm %u table %s\n",id,label,table);
-            std::printf("MEASURED selector prompt %d arm %u setting %s serial 0\n",id,label,setting);
-            std::printf("MEASURED attention_arm prompt %d arm %u width %u five %u shared %u\n",
-                        id,label,*draftSpan,unsigned(verifyFive),unsigned(*shareIndex));
-            const auto &answer=session.request(std::to_string(id)+"_"+std::to_string(tag),
-                                               tokens,output,1,session.requestId,history);
-            if (answer.matchedTokens) throw std::runtime_error("unexpected comparison cache reuse");
-          }
-          draftSpan.reset();
-          shareIndex.reset();
-          verifyFive=false;
-          chooserHistory.reset();
-          continue;
-        }
-        // Pair v2 with P4 on natural prompts. Also measure the old
-        // production policy and plain serial on the fixed question.
-        // Label 3 remains serial for compatibility with earlier traces.
-        // Label 4 is the online-price chooser (runtime setting 3).
-        // Label 5 measures the untrimmed block with lookup disabled.
-        // Label 6 uses v2 with the 288-panel shortlist.
-        auto labels=option("HY4_BENCH_ARMS",id<0 ? "0312":"12");
-        const bool panels=labels.find('6')!=std::string::npos;
-        if ((option("HY4_BENCH_REVERSE","0")=="1") !=
-            (option("HY4_BENCH_ALTERNATE","0")=="1" && id>=0 && id%2))
-          std::reverse(labels.begin(),labels.end());
-        for (const char c:labels) {
-          if (c<'0' || c>'6') throw std::invalid_argument("invalid confirmation arm");
-          session.serial=c=='3';
-          verifyFive=c=='5';
-          const char setting=(session.serial || verifyFive)?'0':c=='4'?'3':c=='6'?'2':c;
-          if (panels) {
-            const char *keep=c=='6'?"288":"0";
-            if (setenv("HY4_DRAFT_SHORTLIST",keep,1) || setenv("HY4_DRAFT_SHORTLIST_UNIT","128",1))
-              throw std::runtime_error("cannot switch shortlist");
-            std::printf("MEASURED panels prompt %d arm %c keep %s unit 128\n",id,c,keep);
-          }
-          if (setenv("HY4_ROW_CHOOSER",std::string(1,setting).c_str(),1))
-            throw std::runtime_error("cannot switch chooser");
-          std::printf("MEASURED selector prompt %d arm %c setting %c serial %d\n",id,c,setting,session.serial);
-          const auto label=std::to_string(id)+"_"+c;
-          const auto &result=session.request(label,tokens,output,1,session.requestId,history);
-          verifyFive=false;
-          if (result.matchedTokens) throw std::runtime_error("unexpected chooser cache reuse");
-        }
-        session.serial=false;
-        chooserHistory.reset();
-        continue;
-      }
-      if (windows) {
-        // Rotate a balanced order across prompts. Each setting occupies
-        // every ordinal once. Each fresh request has its own cache salt.
-        constexpr std::array<unsigned,6> widths{0,8192,4096,2048,1024,512};
-        constexpr std::array<unsigned,6> order{0,1,5,2,4,3};
-        if (setenv("HY4_ROW_CHOOSER","1",1)) throw std::runtime_error("window chooser");
-        for (unsigned index:order) {
-          const auto window=widths[(index+id)%widths.size()];
-          const auto value=std::to_string(window);
-          if (setenv("HY4_DRAFT_WINDOW",value.c_str(),1)) throw std::runtime_error("draft window");
-          const auto price=splash::model::StepCosts::native(history);
-          std::printf("MEASURED window prompt %d width %u d1 %.9f d2 %.9f d3 %.9f d4 %.9f d5 %.9f\n",
-                      id,window,price.d[1],price.d[2],price.d[3],price.d[4],price.d[5]);
-          const auto label=std::to_string(id)+"_"+value;
-          auto &result=session.request(label,tokens,output,1,session.requestId,history,false,true);
-          if (result.matchedTokens) throw std::runtime_error("unexpected window cache reuse");
-        }
-        continue;
-      }
-      std::array<std::vector<uint32_t>,4> outputs;
-      for (int arm=0;arm<4;++arm) {
-        const bool enabled=arm==1 || arm==2;
-        if (setenv("HY4_ROW_CHOOSER",enabled ? "1":"0",1))
-          throw std::runtime_error("cannot switch chooser");
-        const auto name=std::to_string(id)+"_"+std::to_string(arm);
-        auto &result=session.request(name,tokens,output,1,session.requestId,history,false,id>=0);
-        if (result.matchedTokens) throw std::runtime_error("unexpected cache reuse");
-        outputs[arm]=result.outputTokens;
-        if (arm) {
-          auto [a,b]=std::mismatch(outputs[0].begin(),outputs[0].end(),
-                                   outputs[arm].begin(),outputs[arm].end());
-          const auto same=a==outputs[0].end() && b==outputs[arm].end();
-          std::printf("MEASURED comparison prompt %d arm %d equal %d prefix %zu\n",
-              id,arm,int(same),size_t(a-outputs[0].begin()));
-        }
-      }
-    }
-  } else if (which=="prices") {
-    if (output<64 || session.serial)
-        throw std::invalid_argument("expected the price fixture");
-    std::vector<uint32_t> tokens(history);
-    for (uint32_t i=0;i<history;++i) tokens[i]=1+i%16;
-    tokens.insert(tokens.end(),question.begin(),question.end());
-    session.serial=true;
-    const auto &teacher=session.request("serial",tokens,output,1,2,history);
-    session.serial=false;
-    sweep.continuation=teacher.outputTokens;
-    const auto &answer=session.request("prices",tokens,output,1,3,history);
-    sweep={};
-    if (answer.matchedTokens || teacher.matchedTokens)
-        throw std::runtime_error("unexpected reused prompt in price sweep");
-  } else if (which=="sustained" || which=="profile") {
+  if (which=="sustained" || which=="profile") {
     std::vector<uint32_t> tokens(history);
     for (uint32_t i=0;i<history;++i) tokens[i]=1+i%16;
     tokens.insert(tokens.end(),question.begin(),question.end());
     auto &answer=session.request(which,tokens,output,1,2,history,which=="profile");
     if (answer.matchedTokens) throw std::runtime_error("unexpected reused prompt");
-    reads::report();
     if (which=="profile" && !history && output==2 && session.serial) {
       auto &paired=session.request("paired",tokens,256,1,3);
       if (paired.matchedTokens ||
@@ -667,8 +498,26 @@ int run(EngineConfig config,Cache &cache,splash::hy4::Runtime &model,
         throw std::runtime_error("isolated decode differs from paired request");
     }
   } else if (which=="decode") {
-    session.request("seed",question,1);
-    session.request("width",question,output,uint32_t(std::stoul(option("HY4_BENCH_WIDTH","1"))));
+    // HY4_BENCH_HISTORY puts that many pseudo-random tokens before the question (one prompt for every
+    // lane), so the lanes' histories reach the indexer's selection (past 2,048) and the tensor attention kernels.
+    std::vector<uint32_t> tokens=history?prompt(history,0x4c414e45ULL,vocabulary):std::vector<uint32_t>{};
+    tokens.insert(tokens.end(),question.begin(),question.end());
+    session.request("seed",tokens,1);
+    // HY4_BENCH_WIDTHS=1,2,...,8 runs each width in turn in this process
+    // (one load), the row profile printed after each.
+    const std::string widths=option("HY4_BENCH_WIDTHS","");
+    if (widths.empty()) {
+      session.request("width",tokens,output,uint32_t(std::stoul(option("HY4_BENCH_WIDTH","1"))),0,0,
+                      option("HY4_BENCH_ROWPROFILE","0")=="1");
+      if (option("HY4_BENCH_ROWPROFILE","0")=="1") profile::printRows();
+    } else {
+      std::stringstream list(widths);
+      std::string item;
+      while (std::getline(list,item,',')) {
+        session.request("width",tokens,output,uint32_t(std::stoul(item)),0,0,option("HY4_BENCH_ROWPROFILE","0")=="1");
+        if (option("HY4_BENCH_ROWPROFILE","0")=="1") profile::printRows();
+      }
+    }
   } else if (which=="partial") {
     // The fork's seed and suffix with the RNG range limited to this vocabulary.
     auto base=prompt(12048,0x5041525449414cULL,vocabulary);
@@ -683,7 +532,7 @@ int run(EngineConfig config,Cache &cache,splash::hy4::Runtime &model,
   } else if (which=="kvcheck") {
     // KV format checks: real-text prompts from a JSON file, each cold and serial, then (optionally) the
     // same prompt again drafted, a prefix-cache hit. Per generated position a salted 32-bit hash of (position,
-    // token) so that two processes (HY4_KV_FORMAT=bf16 / int8) can be compared without printing any token.
+    // token) so that two processes can be compared without printing any token.
     NSData *data=[NSData dataWithContentsOfFile:[NSString stringWithUTF8String:option("HY4_BENCH_KVFILE").c_str()]];
     NSDictionary *root=data?[NSJSONSerialization JSONObjectWithData:data options:0 error:nil]:nil;
     id entry=root;
@@ -721,9 +570,7 @@ int run(EngineConfig config,Cache &cache,splash::hy4::Runtime &model,
         std::printf("\n");
       };
       session.serial=coldOnly;
-      splash::hy4::kvRangeReport("before");
       report(coldOnly?"serial":"draft",session.request("kv_"+std::to_string(i)+(coldOnly?"_s":"_d"),tokens,output,1,salt,0,kvProfile));
-      splash::hy4::kvRangeReport(("prompt"+std::to_string(i)).c_str());
       if (draft) {
         session.serial=false;
         report("draft_hit",session.request("kv_"+std::to_string(i)+"_dh",tokens,output,1,salt,0,kvProfile));

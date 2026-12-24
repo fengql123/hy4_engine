@@ -1,4 +1,4 @@
-# Derived from Splash (Apache-2.0): dev/tests/server/test_responses.py at upstream commit d40c250f. Modified for the Hy4 F4s engine.
+# Derived from Splash (Apache-2.0): dev/tests/server/test_responses.py at upstream commit d40c250f. Modified for the Hy4 engine.
 import json
 import unittest
 
@@ -72,7 +72,7 @@ class ResponsesTests(HarnessTestCase):
         rendered, kwargs = harness.tokenizer.templates[-1]
         self.assertEqual(rendered[0], {"role": "system", "content": "Be concise."})
         self.assertEqual(rendered[1]["content"], "hello")
-        self.assertEqual(kwargs["reasoning_effort"], "medium")
+        self.assertEqual(kwargs["reasoning_effort"], "high")
         self.assertEqual(
             (
                 runtime.requests[0].frame.logical_max_output_tokens,
@@ -446,7 +446,7 @@ class ResponsesTests(HarnessTestCase):
         with openai_client(harness) as client:
             events = list(
                 client.responses.create(
-                    model="f4s",
+                    model="hy4",
                     input="hello",
                     temperature=0,
                     stream=True,
@@ -498,7 +498,7 @@ class ResponsesTests(HarnessTestCase):
         with openai_client(incomplete_harness) as client:
             incomplete = list(
                 client.responses.create(
-                    model="f4s",
+                    model="hy4",
                     input="hello",
                     temperature=0,
                     stream=True,
@@ -516,7 +516,7 @@ class ResponsesTests(HarnessTestCase):
         with openai_client(reasoning_harness) as client:
             reasoning_events = list(
                 client.responses.create(
-                    model="f4s",
+                    model="hy4",
                     input="hello",
                     temperature=0,
                     stream=True,
@@ -545,7 +545,7 @@ class ResponsesTests(HarnessTestCase):
         with openai_client(phase_harness) as client:
             phase_events = list(
                 client.responses.create(
-                    model="f4s",
+                    model="hy4",
                     input="hello",
                     temperature=0,
                     stream=True,
@@ -572,7 +572,7 @@ class ResponsesTests(HarnessTestCase):
         with openai_client(harness) as client:
             events = list(
                 client.responses.create(
-                    model="f4s",
+                    model="hy4",
                     input="weather",
                     temperature=0,
                     stream=True,
@@ -618,7 +618,7 @@ class ResponsesTests(HarnessTestCase):
         with openai_client(outside_harness) as client:
             outside = list(
                 client.responses.create(
-                    model="f4s",
+                    model="hy4",
                     input="weather",
                     temperature=0,
                     stream=True,
@@ -717,12 +717,12 @@ class ResponsesTests(HarnessTestCase):
         harness = self.harness(FakeRuntime())
         with openai_client(harness) as client:
             first = client.responses.create(
-                model="f4s",
+                model="hy4",
                 input=[{"role": "user", "content": "hello"}],
                 reasoning={"effort": "none"},
             )
             second = client.responses.create(
-                model="f4s",
+                model="hy4",
                 previous_response_id=first.id,
                 input=[
                     {

@@ -10,12 +10,9 @@ namespace splash::hy4 {
 // expert directories before admitting a model to the scheduler.
 inline constexpr char historyModule[] = "e" "n" "gram";
 struct Descriptor final {
-  static constexpr std::string_view weight = "f4s";
+  static constexpr std::string_view weight = "hy4-flash-packed";
   static constexpr std::string_view manifestSha256 =
-      "2f509d3571c768255cec57ef98a02147a32f57216aa3a7a563631aab328e542a";
-  // The public release's manifest: the same weight files, sizes and digests only.
-  static constexpr std::string_view releaseManifestSha256 =
-      "245aa66efde612b81880c9d380618dd39d3e9d000a668dddf93ca114d16eb804";
+      "332bb9e8b9bed863e04def94193512acc9c8a08f673a6b2b30611e22caa639c9";
   static constexpr std::string_view architecture = "hy_v4_flash";
   uint32_t layers{}, hidden{}, vocabulary{}, experts{}, routedWidth{};
   uint64_t sparseLayers{}, tokenHistoryLayers{};
