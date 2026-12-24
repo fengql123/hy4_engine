@@ -22,10 +22,13 @@ cd hy4_engine
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 
-hf download fql/Hy4-flash-1.9bit-Metal --local-dir ../Hy4-flash-1.9bit
+hf download fql/Hy4-flash-1.9bit-Metal --revision f30c69f0ecdef8f0e17d9d5587f19ed4f53cf2ea --local-dir ../Hy4-flash-1.9bit
 make -j4
 python -m install ../Hy4-flash-1.9bit
 ```
+
+Keep the `--revision`: this engine reads the first version of the weights. Since 24 December 2026 the newest version on
+Hugging Face has another format, which it does not read yet.
 
 `python -m install` checks the SHA-256 of every weight file and writes the location to `build/f4s.json`. Run it again after
 moving the weights or deleting `build/`.
@@ -71,7 +74,7 @@ The figures for several requests are totals over all of them.
 ## How it works
 
 - **Weights.** One multiplication yields four weights, and each unpacked block goes straight into the matrix product.
-  [FORMAT.md](https://huggingface.co/fql/Hy4-flash-1.9bit-Metal/blob/main/FORMAT.md) describes the files byte by byte.
+  [FORMAT.md](https://huggingface.co/fql/Hy4-flash-1.9bit-Metal/blob/f30c69f0ecdef8f0e17d9d5587f19ed4f53cf2ea/FORMAT.md) describes the files byte by byte.
 - **Expert store.** Experts of all sizes share one cache. While a layer runs, the next layer's router predicts which experts
   to read ahead.
 - **Drafting.** The model's drafter proposes up to five tokens. A cost model fitted to the running machine decides how many
