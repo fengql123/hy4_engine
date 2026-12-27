@@ -39,6 +39,41 @@ int main(int argc,char **argv) {
         }
         ++checked;
     };
+    // A step right after the idle fill began: every expert that the layer routes has its slot, but the last one is still being read.
+    {
+        model::SsdReaders slow(1);
+        ExpertStore empty(gpu,slow,m,StorePlan::make(m,5ull<<30,gpu.capabilities().maxBufferLengthBytes));
+        std::vector<uint32_t> first;
+        for (uint32_t e=0;e<(width+7)/8;++e) if (empty.present(1,e)) first.push_back(e);
+        empty.fill([] {});
+        empty.beginStep(true,true,1);
+        empty.route(1,std::span(first).last(1));
+        const auto address=static_cast<const uint64_t *>(empty.buffers(1).addresses.contents())[first.back()];
+        if (!address) throw std::runtime_error("a layer went on without an expert that the idle fill was still reading");
+        for (uint32_t l=2;l<layers;++l) empty.route(l,{});
+        empty.commit(1);
+        // The same in the two halves of a prompt's load, whose table has the slot's address whether or not the read ended.
+        empty.fill([] {});
+        std::vector<uint32_t> second;
+        for (uint32_t e=0;e<(width+7)/8;++e) if (empty.present(2,e)) second.push_back(e);
+        empty.beginStep(false,true,1);
+        empty.routeBegin(1,{});
+        empty.routeEnd(1);
+        empty.routeBegin(2,std::span(second).last(1));
+        empty.routeEnd(2);
+        const auto &r=m.experts.at(2).records[second.back()];
+        const uint64_t at=static_cast<const uint64_t *>(empty.loadAddresses().contents())[second.back()];
+        const auto slots=empty.writes();
+        bool same=false;
+        for (const auto &chunk:std::span(slots).first(slots.size()-m.experts.size()))
+            if (at>=chunk.gpuAddress() && at+r.size<=chunk.gpuAddress()+chunk.sizeBytes()) {
+                m.experts.at(2).source->readFile(r.offset+r.size-want.size(),want);
+                same=!std::memcmp(want.data(),static_cast<const uint8_t *>(chunk.contents())+(at-chunk.gpuAddress())+r.size-want.size(),want.size());
+            }
+        if (!same) throw std::runtime_error("a prompt's layer went on before the idle fill had read its expert");
+        for (uint32_t l=3;l<layers;++l) {empty.routeBegin(l,{}); empty.routeEnd(l);}
+        empty.commit(1);
+    }
     for (uint32_t step=0;step<steps;++step) {
         if (step%4==0) {
             store.release(1);

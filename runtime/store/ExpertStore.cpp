@@ -105,6 +105,8 @@ void ExpertStore::fill(const std::function<void()> &wake) {
     running=0;
     haltAhead();
     settle(true);
+    // Every read ahead has landed. The mark of one whose prompt was cancelled must not meet the reads below.
+    aheadLayer=0;
     std::vector<Loading::Read> reads;
     uint32_t layer{};
     while (reads.empty() && filled<layers*8) {
@@ -174,7 +176,8 @@ void ExpertStore::settle(bool all) {
         bool done=true;
         for (size_t j=0;j<a->reads.size();++j) {
             if (all) a->await(j);
-            if (a->ended(j)) settle(*a,j);
+            // A failed read of the layer that waits stays for awaitRouted(), which reports it if the layer needs the expert.
+            if (a->ended(j) && !(a->layer==waiting && a->open[j] && a->failed(j))) settle(*a,j);
             else done=false;
         }
         return done;
@@ -286,13 +289,14 @@ void ExpertStore::admit(uint32_t layer,std::span<const uint32_t> ids) {
     for (auto x:placed) {
         const auto bytes=l.records[x.expert].size;
         counts.demand+=bytes;
-        if (!x.hit) pending.push_back(x.expert);
-        else if (aheadLayer!=layer || !aheadMark[x.expert]) counts.hit+=bytes;
-        else {
+        if (!x.hit) {pending.push_back(x.expert); continue;}
+        // Its slot may still be read into, by a read ahead or by the idle fill that this step interrupted.
+        const bool there=addresses(layer)[x.expert];
+        if (!there) ++late;
+        if (aheadLayer==layer && aheadMark[x.expert]) {
             counts.used+=bytes;
-            if (addresses(layer)[x.expert]) {counts.ready+=bytes; ++counts.inTime;}
-            else ++late;
-        }
+            if (there) {counts.ready+=bytes; ++counts.inTime;}
+        } else if (there) counts.hit+=bytes;
     }
     if (aheadLayer==layer) aheadLayer=0;
     std::sort(pending.begin(),pending.end(),[&](auto a,auto b){
@@ -314,9 +318,11 @@ void ExpertStore::begin(uint32_t layer,std::span<const uint32_t> ids) {
         awaited=load(layer,std::move(reads),readers.readers(),parts);
     }
     ++next;
+    waiting=layer;
 }
 void ExpertStore::end(uint32_t layer) {
     if (layer+1!=next) throw std::logic_error("no layer load to end");
+    waiting=0;
     const auto own=std::exchange(awaited,nullptr);
     if (!absent) return;
     const double from=ledger?awakeMilliseconds()/1000:0;
@@ -339,6 +345,7 @@ void ExpertStore::route(uint32_t layer,std::span<const uint32_t> ids,const std::
         if (beside && absent && absent<trace[layer].size()) beside();
         if (meanwhile && absent && !landed(layer)) meanwhile();
     } catch (...) {
+        waiting=0;
         if (const auto own=std::exchange(awaited,nullptr)) readers.finish(*own->batch);
         throw;
     }

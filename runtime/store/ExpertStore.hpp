@@ -83,7 +83,8 @@ public:
     void beginStep(bool decode,bool newPrompt,uint32_t rows,bool warmup=false,uint32_t first=1);
     // Between commands, while the engine has nothing to do: reads experts into the places that are still empty (after a
     // start, a restore or growth), some at a time, so that the next prompt finds them. `wake` is called once those have
-    // landed, on a reader's thread, for the next call. The next step ends it, and nothing is evicted for it.
+    // landed, on a reader's thread, for the next call. Nothing is evicted for it, and a step that needs one of them while it
+    // is still being read waits for it.
     void fill(const std::function<void()> &wake);
     model::SsdReaders &ssdReaders() const noexcept {return readers;}
     // While layer - 1 computes, or while route() waits for its experts: starts the reads of the experts of `layer` that are
@@ -185,6 +186,7 @@ private:
     // The experts of aheadLayer read ahead for it, which are no hits.
     std::vector<uint8_t> aheadMark;
     uint32_t aheadLayer{};
+    uint32_t waiting{}; // the layer between begin() and end(), 0 for none
     void haltAhead();
     // Whether every expert `layer` routed has landed; awaitRouted waits for those that have not.
     bool landed(uint32_t layer) const;
