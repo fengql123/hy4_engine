@@ -6,7 +6,7 @@ PYTHON ?= python3
 SOURCES := $(wildcard runtime/*/*.cpp runtime/*/*.mm)
 OBJECTS := $(addprefix build/,$(addsuffix .o,$(basename $(SOURCES))))
 LIB := build/libhy4.a
-GATES := $(addprefix build/,$(addsuffix -test,words verify history pass load manifest remote basis index_keys))
+GATES := $(addprefix build/,$(addsuffix -test,words verify history pass load manifest remote basis index_keys host_steps))
 
 .PHONY: all gates
 all: build/hy4

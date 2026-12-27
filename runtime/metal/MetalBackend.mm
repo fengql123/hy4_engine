@@ -726,7 +726,7 @@ struct HostSteps {
     // The command's submission (BackendAsyncState::beginSubmission).
     uint64_t sequence = 0;
     // The spin's release buffer (HostStepSpin) while awake steps spin, set
-    // before the first step reaches the runner, which reads it.
+    // before the first such step reaches the runner, which reads it.
     __strong id<MTLBuffer> releases = nil;
     // A deque, so that the runner holds on to a step while the submission
     // appends the next.
@@ -1867,6 +1867,9 @@ struct MetalBackend::Impl {
             if (!made.awake) failEncoding("unable to create Metal command buffer");
             [made.awake encodeWaitForEvent:steps->readyEvent value:ready];
             released = encodeSpin(*hostStepSpin, made.awake, kHostStepWaitLoads, failEncoding);
+            // The check may have passed only after this command's first step. The runner reads it for steps with a release
+            // alone, of which this is the first.
+            if (!steps->releases) steps->releases = hostStepSpin->releases;
         }
         made.next = [queue commandBuffer];
         if (!made.next) failEncoding("unable to create Metal command buffer");
