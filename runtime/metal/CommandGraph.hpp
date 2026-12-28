@@ -78,6 +78,15 @@ public:
   // function constants at indices 0 up (ComputeDispatch::constants).
   void scratch(uint32_t bytes) { dispatches_.at(dispatches_.size()-1).threadgroupBytes=bytes; }
 
+  // The last dispatch may run beside those before it (ComputeDispatch::beside).
+  void beside() { dispatches_.at(dispatches_.size()-1).beside=true; }
+  // The dispatches `add` adds run at once: none uses bytes that another of them writes.
+  void together(const std::function<void()> &add) {
+    const size_t first = dispatches_.size();
+    add();
+    for (size_t i = first + 1; i < dispatches_.size(); ++i) dispatches_[i].beside = true;
+  }
+
   // P1 kernels interleave parameter structures with buffer arguments.
   template<class Params> void parameterAt(uint32_t index, const Params &params) {
     static_assert(std::is_trivially_copyable_v<Params>);

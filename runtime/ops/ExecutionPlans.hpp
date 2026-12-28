@@ -2,6 +2,7 @@
 #pragma once
 #include "format/Manifest.hpp"
 #include "metal/MetalBackend.hpp"
+#include <functional>
 #include <set>
 
 namespace splash::ops {
@@ -34,7 +35,26 @@ struct ExecutionPlans {
         }
         return first;
     }
-    std::pair<size_t,size_t> prepare(metal::MetalBackend &gpu) const {
+    // Those of a prompt pass's experts and of its steps around the Neural Engine. Its service gives up an evaluation that waits some seconds for the
+    // GPU, as one does while kernels are compiled: these have to be there before the first pass.
+    void prompts(const std::function<void(std::string,std::vector<uint32_t>)> &warm) const {
+        for (auto &[layer,e]:manifest.experts) {
+            const auto prefix="experts/"+std::to_string(layer)+"/";
+            for (auto step:{"e_in","e_act","e_had","e_out","e_rows"})   // Products::passProducts
+                warm(prefix+step,{policy.passConstants.begin(),policy.passConstants.end()});
+            warm(prefix+"x_weights",{});
+        }
+        for (auto name:{"x_inputs","x_act","x_out","n_inputs","n_inputs_half","n_halves_128","n_gated","n_gated_wide","n_round","n_queries",
+                        "n_queries_paired","n_keys","n_occupy","n_between"}) warm(std::string("neural/")+name,{});
+        for (auto &[key,a]:manifest.matrices) {
+            if (a.scaleGroup || a.readout || !a.n || a.group=="embedding") continue;
+            warm("neural/n_weights",a.constants());
+            warm("neural/n_floats_"+std::to_string(a.blockOut),{});
+            if (a.mixGroup) warm("neural/n_mixed_"+std::to_string(a.mixGroup),{});
+        }
+    }
+    // `some`: those of prompts() alone.
+    std::pair<size_t,size_t> prepare(metal::MetalBackend &gpu,bool some=false) const {
         std::vector<metal::ComputeDispatch> plans;
         std::set<std::pair<std::string,std::vector<uint32_t>>> seen;
         auto warm=[&](std::string name,std::vector<uint32_t> constants={}) {
@@ -45,6 +65,11 @@ struct ExecutionPlans {
             d.threadgroups={1,1,1}; d.threadsPerThreadgroup={32,1,1};
             plans.push_back(std::move(d));
         };
+        prompts(warm);
+        if (some) {
+            gpu.preparePipelines(plans);
+            return {0,plans.size()};
+        }
         auto classes=prefillRowClasses();
         // Every row count a pass can dispatch (decode 1, verify blocks 2..targetVerifyRows, prefill strips up to the
         // tile), not only the first of each prefill row class: a row count whose function names match its class can
@@ -58,7 +83,7 @@ struct ExecutionPlans {
                 auto t=policy.expert(layer,rows);
                 std::vector<uint32_t> fc(t.constants.begin(),t.constants.end());
                 if (!t.direct) warm(prefix+(t.narrow?"e_group":"e_wide"),fc);
-                for (auto head:{"e_prep","e_mid","e_prep_at","e_mid_at","e_reduce"}) warm(prefix+head,fc);
+                for (auto head:{"e_prep","e_mid","e_reduce"}) warm(prefix+head,fc);
                 if (layer<18 && rows>=3 && t.shortProduct) fc.push_back(1);
                 for (auto head:{"e_gu_","e_down_"}) warm(prefix+head+policy.product(t),fc);
             }
@@ -69,6 +94,7 @@ struct ExecutionPlans {
                     auto r=policy.router(rows,a.in,a.out);
                     if (r.splits) {
                         warm(r.function);
+                        warm(r.function+"_half");
                         warm("trunk/r10sum");
                     } else warm(r.function,{0,0,0,0});
                 }
@@ -76,7 +102,7 @@ struct ExecutionPlans {
             }
             // The decode-step kv_b products (Target.cpp directKV): one exact specialisation per verify width.
             if (key.find("kv_b_proj")!=std::string::npos) {
-                warm("trunk/t_kvb_unpack",a.constants());
+                for (auto name:{"trunk/t_kvb_unpack","trunk/t_kvb_panel"}) warm(name,a.constants());
                 for (auto rows:all) if (metal::WeightPolicy::packedKV(rows))
                     for (auto head:{"trunk/t_kvb_key_","trunk/t_kvb_value_"})
                         warm(head+std::to_string(rows),a.constants());
@@ -86,10 +112,15 @@ struct ExecutionPlans {
                 for (uint32_t h:{8u,16u,24u,32u}) for (auto side:{"_key_","_value_"})
                     warm(std::string(h<=16 ? "trunk/t_kvb_mmd" : "trunk/t_kvb_mma")+side+std::to_string(h),
                          a.constants());
-            // The prompt tiles' kv_b product of tokens into the window ring (Target.cpp windowAttention).
-            if (key.find("kv_b_proj")!=std::string::npos)
-                for (auto name:{"trunk/t_xout_ring","trunk/tf16_ring_64_16"}) warm(name,a.constants());
+            if (a.group=="embedding") for (auto name:{"trunk/t_embed","trunk/t_embed_half"}) warm(name,a.constants());
             if (!a.n || a.group=="embedding") continue;
+            // A prompt pass's products (PassProducts.hpp).
+            if (!a.readout) {
+                if (a.mixGroup) warm("trunk/t_mixprep_"+std::to_string(a.mixGroup),a.constants());
+                else for (auto name:{"trunk/t_prep","trunk/t_prep_half"}) warm(name,a.constants());
+                for (auto name:{"trunk/t_gateprep","trunk/t_pass_part","trunk/t_xout","trunk/t_xout_half"}) warm(name,a.constants());
+                if (a.blockOut==128) warm("trunk/t_pass_half",a.constants());
+            }
             if (a.mixGroup) warm("trunk/t3_premix",{a.mixGroup});
             // The vocabulary as the drafter reads it (hy4/Target.cpp draft).
             if (a.readout) {

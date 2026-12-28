@@ -8,3 +8,8 @@ Some Metal kernels and host routines contain parts adapted from Sushi
 (https://github.com/beamivalice/sushi, MIT License) and, through it, from MLX
 (https://github.com/ml-explore/mlx, MIT License). ATTRIBUTION.md lists those
 files. The license texts are in THIRD_PARTY_NOTICES.
+
+Some Metal kernels compute with two rows of inputs, or two attention heads, in
+one FP32 operand, after the token packing of Magnitude
+(https://github.com/magnitudedev/magnitude, Apache License 2.0). Their code was
+written for this engine. ATTRIBUTION.md lists the files.

@@ -342,8 +342,10 @@ private:
                                        const Measured *command) const;
   // The passes left from `first` so that the next holds no more than
   // layersWithinG: an even split (model::passLayers) of the layers left.
-  [[nodiscard]] uint32_t boundedPasses(uint32_t first, double median, uint32_t lengthClass,
+  [[nodiscard]] uint32_t boundedPasses(uint32_t first, double median, uint32_t lengthClass, uint64_t rows,
                                        const Measured *command) const;
+  // The most layers of a pass of a command of `rows` rows (CommandLimits::groupLayers).
+  [[nodiscard]] uint32_t mostLayers(uint64_t rows) const noexcept;
   // A command's prompt length class: its rows' power of two and its deepest
   // lane's position's, so successive chunks of a prompt share one.
   [[nodiscard]] static uint32_t lengthClass(std::span<const model::PrefillLane> lanes) noexcept;

@@ -85,16 +85,6 @@ void describe(std::ostringstream &line, const ClaimSpec &spec, const Need *need)
 
 } // namespace
 
-// HY4_START_SHED=1 lets a start pass a pending cache write
-// (TakeRights::storePastPending); unset or 0 keeps the fork's rule.
-static bool startPastPending() {
-  static const bool on = [] {
-    const char *v = std::getenv("HY4_START_SHED");
-    return v && *v && std::string_view(v) != "0";
-  }();
-  return on;
-}
-
 TakeRights takeRights(const ClaimSpec &spec, const Need &need, MemoryPressure pressure,
                       std::optional<RequestPriority> highestLane) {
   using Reuse = TakeRights::CertainReuse;
@@ -128,15 +118,7 @@ TakeRights takeRights(const ClaimSpec &spec, const Need &need, MemoryPressure pr
           // prefix cache held the room, and every later cold 8,192 prefill
           // lost 1.1-2.6 s. A refused trim leaves its pages for a later pass.
           .rebuiltPools = !belowALane && (spec.cls == ClaimClass::Start || host),
-          // a start that
-          // can wait sheds expert store chunks down to the floor before it
-          // queues, as a lane's own KV growth does. Without it a start short by
-          // less than a chunk waited for a lane to end (8,192 N=4: 15.5 s, the
-          // 55 MB of TokenHistory read-ahead past the sub-chunk slack). The
-          // governor's control pass regrows the store when room returns.
-          .storeAboveFloor = !belowALane && ((inService && (waits || (spec.packedTrim && !need.hostRefused))) ||
-                                            (spec.cls == ClaimClass::Start && waits) || hostCritical),
-          .storePastPending = startPastPending() && !belowALane && spec.cls == ClaimClass::Start && waits,
+          .storeAboveFloor = !belowALane && ((inService && (waits || (spec.packedTrim && !need.hostRefused))) || hostCritical),
           .passCommand = inService && waits && spec.supersedes,
           .convertLane = inService && waits && spec.kvGrowth ? spec.requestId : 0,
           .lanes = need.hostRefused || spec.laneNeeds                      ? Lanes::Own
@@ -651,12 +633,7 @@ MemoryLedger::Run MemoryLedger::take(const VictimQuery &query, const Lacking &la
     if (!taken.gave()) {
       if (taken.outcome == FreeOutcome::Pending && query.rights.waitsForWrites) {
         run.pending = true;
-        // HY4_START_SHED: a start short of bytes takes the store's chunks above their
-        // floors rather than wait for a write that frees none of them
-        // (8,192 N=8: the 4th start waited 5-8 s for one).
-        const Order::Stage held = query.rights.storePastPending && lack.bytes ? Order::Stage::StoreAboveFloor
-                                                                               : Order::Stage::NeedsWrite;
-        ceiling = std::min(ceiling, std::max(Order::stage(*best), held));
+        ceiling = std::min(ceiling, std::max(Order::stage(*best), Order::Stage::NeedsWrite));
       }
       order.pass(*best);
       continue;

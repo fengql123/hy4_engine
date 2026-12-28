@@ -158,6 +158,28 @@ void testStreamingLanesPastTheModelsBreakTheIndexRule() {
   requireKeeps(command(WorkKind::Decode, {0, 0, 0, 0}, 4), "a decode of four lanes over Index pages broke a rule");
 }
 
+// Several lanes' rows keep to those the model joins, where one lane's may be a command's.
+void testJoinedLanesKeepToTheirRows() {
+  model::CommandLimits joined = kLimits;
+  joined.joinedRows = kChunk;
+  requireKeeps(prefill({1000, kChunk - 1000}), "two lanes of a chunk's rows broke a rule", joined);
+  requireBreaks(prefill({1000, kChunk - 999}), "they share", "two lanes past the rows they may share broke no rule", joined);
+  requireKeeps(prefill({4 * kChunk}), "one lane's rows broke the rule for several", joined);
+}
+
+// A pass of more rows than a chunk's runs only the layers whose weights stay in memory for all the chunks.
+void testAPassOfSeveralChunksKeepsToItsLayers() {
+  model::CommandLimits held = kLimits;
+  held.groupLayers = 3;
+  Command group = prefill({kChunk + 1});
+  group.plan.passes = 16;
+  requireKeeps(group, "a pass of three of 48 layers broke a rule", held);
+  group.plan.passes = 12;
+  requireBreaks(group, "more layers", "a pass of four layers broke no rule where memory holds three", held);
+  requireKeeps(group, "a pass of four layers broke a rule where no layers are held");
+  requireKeeps(inPasses(0, 1, 0), "a chunk's rows were held to a group's layers", held);
+}
+
 void testTheFirstRuleBrokenIsNamed() {
   requireBreaks(prefill({kChunk, kChunk, kChunk, kChunk, kChunk}), "batch width",
                 "a wide command of too many rows did not break the width first");
@@ -303,6 +325,8 @@ int main() {
     testLanesPastAChunkAreTheModels();
     testALaneEndingAtAChunkDoesNotRunPastIt();
     testStreamingLanesPastTheModelsBreakTheIndexRule();
+    testJoinedLanesKeepToTheirRows();
+    testAPassOfSeveralChunksKeepsToItsLayers();
     testTheFirstRuleBrokenIsNamed();
     testDenseAttentionPairsAreEveryRowsKeys();
     testAWindowedLayerSaturatesAtItsWindow();

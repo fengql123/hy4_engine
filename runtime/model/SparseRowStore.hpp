@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): runtime/model/SparseRowStore.hpp at upstream commit d40c250f. Modified for the Hy4 engine.
+// Derived from Splash (Apache-2.0): runtime/model/SparseRowStore.hpp at upstream commit d40c250f, stage and prefetch at 9b9c018. Modified for the Hy4 engine.
 #pragma once
 
 // A large table of fixed-size native rows that stays in its source file and
@@ -19,8 +19,9 @@
 // runs ahead of every read in the background, a prefetch's or a streamed
 // expert's read-ahead.
 //
-// A row enters the cache only after the source file was checked unchanged
-// after it was read. A read is tried once more when it fails (SsdReaders).
+// Every stage checks after its reads that the source file is unchanged, and
+// gives out no row otherwise; a prefetched row is in the cache as soon as it
+// was read. A read is tried once more when it fails (SsdReaders).
 // A stage's failed read, a short file, or a source written since it was
 // opened poisons the store: that stage and every later one throw
 // SparseRowError, and no row of the failing batch is cached. A prefetch is a
@@ -86,8 +87,8 @@ struct SparseRowStoreOptions final {
   // The readers its reads run on besides the staging thread: the engine's one
   // pool, which the other streamed weights and KV reads share.
   std::shared_ptr<SsdReaders> readers;
-  // The most rows prefetches may have queued or in flight, whose bytes are
-  // working memory; more are dropped, and with 0 every one.
+  // The most rows prefetches may have queued or in flight; more are dropped,
+  // and with 0 every one.
   uint32_t prefetchRows = 0;
   // The ids of a stage whose scratch the working memory holds; a larger
   // stage grows its scratch past that.
@@ -146,11 +147,11 @@ public:
   [[nodiscard]] static uint64_t cacheRowsFor(uint64_t cacheBytes, uint32_t rowBytes) noexcept;
   // The committed bytes of a cache of `rows` rows.
   [[nodiscard]] static uint64_t cacheBytesFor(uint64_t rows, uint32_t rowBytes) noexcept;
-  // The working memory reserved beside the cache: the payloads of
-  // prefetchRows prefetched rows of rowBytes each, and stage scratch for
-  // stageRows ids (SparseRowStoreOptions). This does not count prefetch
-  // dedupe scratch, the scratch of a larger stage, excess vector capacity,
-  // job/queue metadata, allocator overhead or reader thread stacks.
+  // The working memory reserved beside the cache: the ids of prefetchRows
+  // prefetched rows, stage scratch for stageRows ids (SparseRowStoreOptions)
+  // and a row of rowBytes for each reader. This does not count the scratch of
+  // a larger or a second stage, excess vector capacity, job/queue metadata,
+  // allocator overhead or reader thread stacks.
   [[nodiscard]] static uint64_t workingBytes(uint32_t rowBytes, uint32_t prefetchRows, uint32_t stageRows) noexcept;
 
   // Allocates the cache now. Throws std::invalid_argument when the table is
@@ -178,22 +179,21 @@ public:
   // Stages the rows of `ids` (any order, repeats allowed): row u of `rows`
   // (u * rowBytes) holds the u-th distinct id's row, and slots[i] = u for
   // ids[i]. rows must hold ids.size() rows and slots ids.size() values.
-  // Blocks until every row is staged. With `adoptPrefetch`, it first
-  // finishes the prefetches in flight (a read-ahead of the rows this stage
-  // takes), helping read them; otherwise it leaves them to the readers and
-  // may read a row they are reading too. Throws SparseRowError when a row
-  // cannot be read (and poisons the store) or an id is past the table (a
+  // Blocks until every row is staged. It waits for no prefetch, whose rows may
+  // be another request's: a row not yet in the cache is read here, ahead of
+  // every prefetch, even while one is reading it. Throws SparseRowError when a
+  // row cannot be read (and poisons the store) or an id is past the table (a
   // defect of the caller), std::invalid_argument when rows or slots are too
-  // small. Stages are serialized.
+  // small. Any thread, several at once.
   SparseRowStageResult stage(std::span<const uint32_t> ids, std::span<uint8_t> rows, std::span<uint32_t> slots,
-                             SparseRowUse use, bool adoptPrefetch = false);
+                             SparseRowUse use);
 
   // Starts reading the rows of `ids` that are not cached into the cache, on
-  // the readers, below any stage's reads. Returns at once. Rows beyond the
-  // bound of queued rows, and rows it fails to read, are dropped and
-  // counted. Ids past the table are ignored (a prefetch is only a hint). A
-  // source written since it was opened poisons the store, which the next
-  // stage reports.
+  // the readers, below any stage's reads. Returns at once, and each row is in
+  // the cache once it was read. Rows beyond the bound of queued rows, and rows
+  // it fails to read, are dropped and counted. Ids past the table are ignored
+  // (a prefetch is only a hint). A source written since it was opened is found
+  // by the next stage, which poisons the store and gives out no row.
   void prefetch(std::span<const uint32_t> ids);
 
   // the most rows the cache holds from now on, between 1 and the rows

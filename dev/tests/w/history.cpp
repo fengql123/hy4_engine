@@ -179,7 +179,7 @@ int main(int argc,char **argv) try {
             start,rows,trial,graph.command().dispatches.size(),ms(t0,t1),ms(t1,t2),timing.gpuSeconds*1000,ms(t0,t3),
             c.demand-before.demand,c.hit-before.hit,c.read-before.read,c.routedMacs-before.routedMacs,timing.busySeconds*1000);
         hex(hash);
-        return std::pair(hash,c.read==before.read);
+        return std::pair(hash,c.misses==before.misses);   // a forecast may still read ahead
     };
     if (prep) {
         for (;restored<history;restored+=chunk) {

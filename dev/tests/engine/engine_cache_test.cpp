@@ -5349,7 +5349,8 @@ void testWindowsTrimWhatEveryHolderPassed() {
   windowed.run(1, prompt, 3);
   require(cache.trimWindows() == 1 && windowed.forms(1) == "SFFF", "three published pages did not trim the first");
   windowed.run(1, prompt, 8);
-  require(cache.trimWindows() == 5 && windowed.forms(1) == "SSSSSSFFF" &&
+  require(cache.trimWindows(true, 0, 2) == 2 && windowed.forms(1) == "SSSFFFFFF", "a bounded trim did not take the oldest pages alone");
+  require(cache.trimWindows() == 3 && windowed.forms(1) == "SSSSSSFFF" &&
               cache.snapshot().window->trimmedPages == 6 && cache.trimWindows() == 0,
           "the pages the window passed were not trimmed, or trimmed twice");
   static_cast<void>(cache.cutPageTable(1));

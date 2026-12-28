@@ -5,7 +5,6 @@
 #include <stdexcept>
 #include <array>
 #include <string_view>
-#include "hy4/PromptTail.hpp"
 #include "draft/AdaptiveChooser.hpp"
 #include "hy4/Checkpoint.hpp"
 #include "hy4/Sampling.hpp"
@@ -20,8 +19,11 @@ struct RuntimeConfig {
     ::hy4::RouteRecorder *trace{};
     bool draft=false,verifyAll=false;
     std::shared_ptr<model::SlotFile> states{};
-    size_t tailBytes{};
     uint32_t tileRows{};
+    // Where not all experts fit: how many chunks of a prompt go through a pass's layers one after the other (Target::parts), the most layers they do so
+    // together, and that the store reads for the layers in turn (Chunk::turns).
+    uint32_t blocks=1,groupLayers=0;
+    bool turns=false;
 };
 
 class Runtime final : public model::Model {
@@ -54,10 +56,6 @@ private:
         // the whole prompt, for reading a later chunk's TokenHistory rows ahead.
         std::vector<uint32_t> promptTokens;
         std::vector<float> waiting;
-        std::weak_ptr<const Boundary> checkpoint;
-        // The prompt's last strip as an earlier request with the same prompt left it, between the passes of the command
-        // that restores it.
-        PromptTail::Strip strip;
         Sampling sample;
         DraftContextPlan draft;
         // The proposals of the pass in flight and the chance the drafter gave each.
@@ -72,6 +70,8 @@ private:
     bool lastWasDecode=false;
     // The drafter for the requests of a decode pass: their proposals follow the anchors in their histories.
     void propose(Ticket &,std::span<const ModelBatchItem>);
+    metal::CommandTicket send(std::span<const Chunk> blocks,model::LayerRange,uint32_t chosen,std::function<void()> completion);
+    metal::CommandTiming again(Ticket &);
     struct Slot {
         MetalBuffer page,index,pending,next,previous,draftLists;
         uint32_t sourceRow{};
@@ -85,10 +85,12 @@ private:
     prefetch::ExpertStore &store;
     kv::PageStorage &kv;
     RuntimeConfig config;
-    PromptTail tails;
     model::ElasticPool *elastic[1];
     std::vector<Slot> slots;
     std::map<uint64_t,Request> requests;
+    // The request whose prompt the store reads for, and whether it was given up since: the store hears of it before the next command.
+    std::optional<uint64_t> reading;
+    bool readingEnds=false;
     // The most rows a request verifies in a pass: the token it has and the drafter's proposals.
     uint32_t draftRows=1;
     // Proposal j of the k-th drafting request and the logit of its chance (Target::draft).

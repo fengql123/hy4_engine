@@ -29,6 +29,12 @@ class Hy4Tests(unittest.TestCase):
         cmd = server._native_command(args, "/installed")
         self.assertEqual(cmd[:3], [str(server.ROOT / "build/hy4"), "serve-native", "/installed"])
 
+    def test_expert_usage_has_a_count_for_every_expert(self):
+        rows = [line.split() for line in server.EXPERT_USAGE.read_text().splitlines()]
+        self.assertEqual({len(row) for row in rows}, {512})
+        self.assertEqual(len(rows), 41)
+        self.assertTrue(all(any(map(int, row)) for row in rows))
+
     def test_harness_ancestry_round_trip(self):
         frame = native_peer.request_frame(prompt_tokens=(101, 102))
         hints = replace(frame, expert_history=(10101, 4343))

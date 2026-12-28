@@ -13,6 +13,7 @@
 #include <cstdio>
 #include "engine/MemoryGovernor.hpp"
 #include "engine/MemoryPlan.hpp"
+#include "engine/StreamedMemoryPlan.hpp"
 #include "engine/KvPageTier.hpp"
 #include "hy4/Runtime.hpp"
 #include "ops/ExecutionPlans.hpp"
@@ -24,6 +25,7 @@
 #include <atomic>
 #include <cerrno>
 #include <charconv>
+#include <numeric>
 
 namespace {
 using namespace splash;
@@ -31,6 +33,18 @@ using namespace splash::engine;
 using Limits=model::ExecutionLimits;
 namespace fs=std::filesystem;
 namespace w=splash::hy4;
+
+// How many chunks of a prompt go through a pass's layers one after the other where the store holds `room` of all experts' bytes: as many as it takes until
+// the drive brings the missing ones while the chunks are computed. An M4 Pro's reads between a sixth and a fifth of all experts in the time of a chunk.
+uint32_t promptBlocks(uint64_t room,uint64_t all) {
+    return std::min<uint32_t>(w::Target::kGroupBlocks,1+uint32_t(5.4*(1-double(room)/all)));
+}
+// The most layers they do so together: their experts stay until the last chunk has used them, in a third of the room, beside those of the next layers.
+uint32_t promptLayers(const prefetch::StorePlan &plan,size_t width,uint64_t room) {
+    uint64_t largest=0;
+    for (auto at=plan.sizes.begin();at<plan.sizes.end();at+=width) largest=std::max(largest,std::accumulate(at,at+width,uint64_t{0}));
+    return std::clamp<uint64_t>(room/3/largest,1,w::Target::kGroupLayers);
+}
 struct Options {
     fs::path root,cacheRoot;
     bool persistent=false;
@@ -66,7 +80,7 @@ struct Options {
             else if (flag=="--decode-share") share=std::stod(value);
             else if (flag=="--idle-release") idle=value=="off"?INFINITY:std::stod(value);
             else if (flag=="--relaunch-context") context=std::stoul(value);
-            // Lossy, off by default: the flag sets HY4_EXPERT_BIAS before anything reads it.
+            // Lossy, 0.2 by default: the flag sets HY4_EXPERT_BIAS before anything reads it.
             else if (flag=="--expert-cache-bias") setenv("HY4_EXPERT_BIAS",value.c_str(),1);
             else throw std::invalid_argument("unsupported Hy4 option "+flag);
         }
@@ -237,7 +251,11 @@ int serve(const Options &options) {
         for (const char *name:{"hy4_mla_attend_tc_q8l","hy4_mla_attend_tcw_q8l",
                                "hy4_mla_w1_q8l","hy4_mla_draft_q8l","hy4_mla_merge","hy4_kv_int8",
                                "p1_short_q8","p1_short16_q8","p1_short8_q8","p1_range_q8",
-                               "win_gather_q8","win_scores","win_values"}) {
+                               "win_gather_q8","win_turn","win_pair","win_codes","win_weights","win_values","pick_absorb","pick_absorb_plain","pick_weights","pick_values",
+                               "pick_expand","hy4_kv_basis","hy4_kv_basis_f32","hy4_kv_basis_half","hy4_kv_unpack",
+                               "plain_product_half_bf16","plain_product_half_half","plain_product_half_f32","to_half_f32","to_half_bf16",
+                               "p1_advance","p1_advance_f32","p1_advance_head","p1_update","p1_rms_half_f32",
+                               "p1_tokenHistory_half","p1_history"}) {
             metal::ComputeDispatch d;
             d.pipelineName=name;
             d.threadgroups={1,1,1}; d.threadsPerThreadgroup={32,1,1};
@@ -249,7 +267,7 @@ int serve(const Options &options) {
         // of an 8,232-token prompt) and p1_absorb_r8 (8-row verify) were late in every run
         // (17 ms cold shader cache, 0.5 ms warm).
         // host_step_wait is the backend's own (created by its first host step, 0.1-0.2 ms).
-        for (const char *name:{"hy4_scatter","hy4_add","hy4_embed","hy4_choose","draft_spread","draft_norms","draft_correct",
+        for (const char *name:{"hy4_scatter","hy4_add","hy4_choose","draft_spread","draft_norms","draft_correct",
                                "draft_feedback","hy4_hyper_post","hy4_index_pending","hy4_index_pool",
                                "hy4_index_score","hy4_index_score_prefill","hy4_index_select","hy4_linear_bf16w_f32_bf16",
                                "hy4_linear_dec8_bf16w_f32_f32","hy4_rope","hy4_route","hy4_swiglu","p1_absorb",
@@ -310,8 +328,9 @@ int serve(const Options &options) {
     const uint32_t ssdReaders=16;
     std::cerr<<"MEASURED ssd readers "<<ssdReaders<<"\n";
     auto readers=std::make_shared<model::SsdReaders>(ssdReaders);
-    auto plan=prefetch::StorePlan::make(m,options.expert?std::min(options.expert,limit):limit,
-                                         device.maxBufferLengthBytes);
+    // The store starts with its first chunk. What it may grow to and what it keeps follow once the rest of the engine is
+    // in memory (boundExperts).
+    auto plan=prefetch::StorePlan::make(m,limit,device.maxBufferLengthBytes);
     // The ENGC key is (routed layer - 1, expert). Validate every position,
     // including holes, before handing the flat size table to the pool.
     std::map<uint32_t,size_t> classes;
@@ -328,12 +347,9 @@ int serve(const Options &options) {
     }
     if (index!=plan.sizes.size()) throw std::logic_error("unexpected extra slot");
     std::cerr<<"MEASURED installation "<<m.name<<" bytes "<<m.bytes<<" slots "<<index
-             <<" sizes "<<classes.size()<<" floor "<<plan.floorBytes<<"\n";
+             <<" sizes "<<classes.size()<<" least "<<plan.leastBytes<<" all "<<plan.allBytes<<"\n";
     for (auto [size,count]:classes) std::cerr<<"MEASURED slot "<<size<<" count "<<count<<"\n";
-    if (!options.retain) {
-        plan.capBytes=plan.floorBytes;
-        plan.chunks.resize(1);
-    }
+    if (!options.retain) plan.bound(plan.leastBytes,plan.leastBytes);
     prefetch::ExpertStore store(gpu,*readers,m,plan,options.retain);
     // Runtime::forward requests all logits only for decode. A prefill
     // calls collapse once per lane with one row. Retain general callers'
@@ -415,11 +431,6 @@ int serve(const Options &options) {
         std::cerr<<"MEASURED allocation index_sources_released "<<saved<<"\n";
     }
     auto layout=w::pagesFor(m);
-    // Limit host copies to the byte cost of one KV extent. Charge it
-    // before choosing the expert and page split, even while still empty.
-    const size_t tailBytes=
-        size_t(layout.minimumExtentPages())*layout.bytesPerModelPage();
-    std::cerr<<"MEASURED prompt tail budget "<<tailBytes<<"\n";
     if (w::expertBias()>0) {
         char text[64];
         std::snprintf(text,sizeof text,"expert bias %.2f (lossy)",double(w::expertBias()));
@@ -432,7 +443,7 @@ int serve(const Options &options) {
         for (auto &r:pair.second.records) bank+=r.size;
         fileBytes+=pair.second.source->bytes();
     }
-    const uint64_t hostHeld=target.tokenHistoryBytes()+tailBytes+(requested?lookupBytes:0);
+    const uint64_t hostHeld=target.tokenHistoryBytes()+(requested?lookupBytes:0);
     std::cerr<<"MEASURED capacity requested "<<requested<<" detected "<<detected<<" physical "<<physical
              <<" budget "<<limit
              <<" nonexpert "<<nonexpert<<" held "<<hostHeld<<"\n";
@@ -465,6 +476,44 @@ int serve(const Options &options) {
                  <<layout.bytesPerModelPage(kv::PageForm::Slim)<<"\n";
     }
     KvPool pool(pages,Limits::runwayPages(extent,options.lanes));
+    // Splash's memory plan (engine::planStreamedMemory): the KV of one request of --max-context tokens has its room, and the
+    // experts take the rest. Where all of them fit, they stay. Otherwise the store gives chunks back to KV down to 85% of
+    // its size, and grows again as memory allows. A size of --expert-memory is the store's, exactly.
+    // promptPages: those of a prompt command's rows.
+    struct ExpertRoom {uint64_t cap,floor,rest;};
+    const auto planExperts=[&](uint32_t promptPages) {
+        const auto held=gpu.refreshMemoryStats();
+        const uint64_t least=store.state().currentBytes;
+        // Neither experts nor KV: it stays while the engine runs.
+        const uint64_t rest=std::max(held.allocatedBytes,held.deviceCurrentAllocatedBytes)+hostHeld-least-
+                            pages.actualAllocatedBytes();
+        StreamedMemoryInputs in;
+        in.hardBudgetBytes=limit;
+        // An extent more for KV than Splash counts: beside its window a lane keeps the first pages of its prompt Full, and
+        // the last command's until the next one packs them. And two Slim ones: where several conversations open at once,
+        // packing fills those before a Full extent is empty, and without room for them the store gives up a whole chunk.
+        in.fixedBytes=rest+uint64_t(extent)*(layout.bytesPerModelPage()+
+                                             (layout.packedSlim?2*layout.bytesPerModelPage(kv::PageForm::Slim):0));
+        in.kvLayout=layout;
+        in.windowTokens=in.requestedContextTokens=options.context;
+        in.experts={plan.allBytes,least,{options.expert?StreamedSetting::Mode::Size:StreamedSetting::Mode::Auto,options.expert}};
+        in.groupPages=promptPages;
+        in.lanes=options.lanes;
+        const auto result=planStreamedMemory(in);
+        if (!result.plan) throw std::runtime_error(result.error);
+        const auto &planned=*result.plan;
+        const uint64_t cap=planned.expertBytes?planned.expertBytes:plan.allBytes;
+        const uint64_t floor=!planned.expertBytes?cap:planned.expertFloorBytes?planned.expertFloorBytes:
+                             uint64_t(planned.expertFloorShare*double(cap));
+        return ExpertRoom{cap,floor,rest};
+    };
+    // Where not all experts fit, several chunks of a prompt go through a few layers together, so that each expert is read once for all of them.
+    const uint64_t room=planExperts(0).cap;
+    const bool turns=options.retain && prefetch::cachePolicy()==prefetch::CachePolicy::Cost && room<plan.allBytes;
+    const uint32_t blocks=turns ? promptBlocks(room,plan.allBytes) : 1,groupLayers=promptLayers(plan,m.descriptor.experts,room);
+    const uint32_t promptPages=blocks>1 ? blocks*Limits::prefillTokenBudget/kv::kPageTokens : 0;
+    target.group(blocks);
+    std::cerr<<"MEASURED prompt chunks together "<<blocks<<" layers "<<groupLayers<<" bytes "<<target.groupBytes(blocks)<<" experts in turn "<<turns<<"\n";
     std::shared_ptr<model::DiskBudget> budget;
     std::unique_ptr<CacheDirectory> directory;
     std::shared_ptr<model::SlotFile> kvFile,states;
@@ -505,7 +554,7 @@ int serve(const Options &options) {
     }
     const uint32_t headPages=layout.packedSlim ? 4u : 0u;
     Cache cache(pool,tier.get(),budget,std::nullopt,
-        CacheWindowPolicy{layout.windowPages(),layout.slimmable(),kvWindowFloorPages(layout,0)+headPages,headPages,
+        CacheWindowPolicy{layout.windowPages(),layout.slimmable(),kvWindowFloorPages(layout,promptPages)+headPages,headPages,
                           layout.packedSlim});
     if (directory) {
         std::vector<PersistedKv> blocks;
@@ -520,18 +569,27 @@ int serve(const Options &options) {
     }
     const auto control=std::getenv("HY4_DRAFT");
     bool draft=control?std::string_view(control)=="1":options.verifyAll;
-    w::Runtime model(gpu,weights,target,store,pages,{options.lanes,eos,nullptr,draft,options.verifyAll,states,tailBytes,tile});
-    // The expert budget is elastic. KV pages replace store chunks through
-    // the original governor. Charge driver allocations once, by difference.
-    // The first window trim needs somewhere to write its packed pages.
-    // Charge that extent before the expert pool takes the remaining room.
+    w::Runtime model(gpu,weights,target,store,pages,{options.lanes,eos,nullptr,draft,options.verifyAll,states,tile,blocks,groupLayers,turns});
+    // The first window trim needs somewhere to write its packed pages: that extent is there before the experts take theirs.
     if (layout.packedSlim) static_cast<void>(pool.fillRunway(kv::PageForm::Slim));
+    auto boundExperts=[&] {
+        const auto [cap,floor,rest]=planExperts(promptPages);
+        store.bound(cap,floor);
+        // As at a restore, only critical pressure keeps the store from its floor.
+        const auto taking=governor.ledger().open({.cls=ClaimClass::Floor});
+        {
+            const MemoryGovernor::Scope scope(governor,taking);
+            while (store.state().currentBytes<store.state().floorBytes && store.grow(governor.allocationAdmission())) {}
+        }
+        governor.ledger().close(taking);
+        const auto state=store.state();
+        std::cerr<<"MEASURED expert plan cap "<<state.capBytes<<" floor "<<state.floorBytes<<" of "<<plan.allBytes
+                 <<" rest "<<rest<<" kv_room "<<limit-rest-state.capBytes<<"\n";
+    };
     auto growAndReport=[&](double now) {
         const auto pressure=querySystemMemoryPressure().value_or(MemoryPressure::Normal);
+        if (options.retain) boundExperts();
         governor.growToTargets(now,pressure);
-        (void)gpu.refreshMemoryStats();
-        if (store.fitGrowth(governor.snapshot().headroomBytes,uint64_t(extent)*layout.bytesPerModelPage()))
-            governor.growToTargets(now,pressure);
         const auto used=gpu.refreshMemoryStats();
         const uint64_t storage=store.state().currentBytes;
         const auto kvBytes=pages.actualAllocatedBytes();
@@ -545,7 +603,7 @@ int serve(const Options &options) {
                  <<" weights_including_draft "<<nonexpert<<" scratch "<<targetScratch
                  <<" context "<<options.context<<" kv_one_lane "<<laneBytes<<" kv "<<kvBytes
                  <<" other_metal "<<used.allocatedBytes-named<<" driver "<<driver
-                 <<" token_history "<<target.tokenHistoryBytes()<<" tail "<<tailBytes
+                 <<" token_history "<<target.tokenHistoryBytes()
                  <<" lookup_charged "<<(requested?lookupBytes:0)<<" host "<<hostHeld
                  <<" store "<<storage<<" bank "<<bank<<" share_ppm "<<1000000*storage/bank
                  <<" expert_files "<<fileBytes<<" file_share_ppm "<<1000000*storage/fileBytes
@@ -610,10 +668,14 @@ int serve(const Options &options) {
            <<",\"maximum_context_tokens\":"<<info.maximumContextTokens
            <<",\"model\":\""<<m.name<<"\",\"allocated_bytes\":"<<allocated
            <<",\"process_disk_read\":"<<(metered?std::to_string(usage.ri_diskio_bytesread):"null")
-           <<",\"expert_bytes\":"<<store.state().currentBytes<<",\"disk_quota\":"<<quota
+           <<",\"expert_bytes\":"<<store.state().currentBytes<<",\"expert_floor_bytes\":"<<store.state().floorBytes
+           <<",\"expert_cap_bytes\":"<<store.state().capBytes<<",\"disk_quota\":"<<quota
            <<",\"expert_demand\":"<<bytes.demand<<",\"expert_hit\":"<<bytes.hit
            <<",\"expert_read\":"<<bytes.read<<",\"decode_demand\":"<<decode.demand
            <<",\"decode_hit\":"<<decode.hit<<",\"decode_read\":"<<decode.read
+           <<",\"decode_ready\":"<<decode.ready<<",\"decode_speculative\":"<<decode.speculative
+           <<",\"decode_experts\":"<<decode.experts<<",\"decode_experts_in_memory\":"<<decode.inMemory
+           <<",\"decode_wait_ms\":"<<1000*decode.waitSeconds<<",\"decode_tokens\":"<<store.decodeTokens()
            <<",\"expert_retries\":"<<bytes.retries
            <<",\"expert_speculative\":"<<bytes.speculative<<",\"expert_used\":"<<bytes.used
            <<",\"expert_ready\":"<<bytes.ready

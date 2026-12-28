@@ -1,7 +1,9 @@
 #include "hy4/Products.hpp"
 #include "metal/kernels/hy4/hy4_abi.h"
+#include <algorithm>
 #include <bit>
 #include <cmath>
+#include <limits>
 
 namespace splash::hy4 {
 using metal::BufferStorage;
@@ -58,7 +60,7 @@ Products::Products(MetalBackend &gpu,const format::Manifest &m,uint32_t tileRows
         total+=b.allocatedBytes();
         return b;
     };
-    uint64_t mixSize=0,xpSize=0,partSize=0,counters=0;
+    uint64_t mixSize=0,xpSize=0,partSize=0,counters=0,widest=0;
     for (auto &[name,a]:m.matrices) if (a.scaleGroup)
         for (uint32_t rows=1;rows<=capacity;++rows)
             partSize=std::max<uint64_t>(partSize,4ull*rows*a.out*policy.router(rows,a.in,a.out).splits);
@@ -68,6 +70,7 @@ Products::Products(MetalBackend &gpu,const format::Manifest &m,uint32_t tileRows
         if (maxReadoutRows && name=="model.embed_tokens.weight") continue;
         if (a.mixGroup) mixSize=std::max<uint64_t>(mixSize,4ull*capacity*a.in);
         counters=std::max<uint64_t>(counters,4ull*a.out/a.blockOut);
+        widest=std::max<uint64_t>(widest,a.in);
         for (uint32_t n=1;n<=(a.out==m.descriptor.vocabulary?readoutCapacity:capacity);++n) {
             auto tile=policy.trunk(a.in,a.out,a.blockOut,n,a.readout);
             auto r=tile.rows==1?policy.vectorRows(n):up(n,tile.rows)*tile.rows;
@@ -86,27 +89,35 @@ Products::Products(MetalBackend &gpu,const format::Manifest &m,uint32_t tileRows
         b=gpu.view(storage,0,nb);
     };
     reuse(xp,xpSize,act,slots*hidden*2,"prepared rows / expert activation");
-    reuse(partial,partSize,product,slots*hidden*8,"projection splits / expert products");
+    // Between the experts a prompt pass has the two halves of its widest gated inputs there, in half precision (betweenExperts).
+    room=alloc(std::max<uint64_t>({partSize,slots*hidden*8,4ull*kPassRows*widest}),"projection splits / expert products");
+    partial=gpu.view(room,0,partSize);
+    product=gpu.view(room,0,slots*hidden*8);
     counter=alloc(counters,"projection counters");
     std::memset(counter.contents(),0,counters);
     groups=alloc(slots*groupWords*4,"route groups");
-    earlyIds=alloc(slots*4,"resident prompt picks");
-    lateIds=alloc(slots*4,"pending prompt picks");
-    lateSlots=alloc(slots*4,"pending prompt slots");
-    partGrids=alloc(2ull*kPartTiles*kGridWords*4,"prompt product grids");
-
+    for (const bool late:{false,true}) {
+        uint64_t batches=0,tiles=0,picks=0;
+        for (const Batches &b:{passBatches(kPassRows),groupBatches(NeuralExperts::kGroups)}) {
+            if (late && b.room==kGroupRoom) continue;
+            batches=std::max<uint64_t>(batches,b.count);
+            tiles=std::max(tiles,uint64_t{b.count}*b.tiles());
+            picks=std::max(picks,uint64_t{b.count}*b.room);
+        }
+        passParts[late]={alloc(16*tiles,"prompt pass tiles"),alloc(4*picks,"prompt pass picks"),alloc(12*batches*kPassSteps,"prompt pass grids")};
+    }
+    passLive=alloc(4ull*kPassRows,"prompt pass live picks");
 }
 
 void Products::linear(CommandGraph &graph,const Projection &p,MetalBuffer x,MetalBuffer y,uint32_t rows,
-                      uint32_t outputStride,const Ring *ring) const {
+                      uint32_t outputStride) const {
     auto &a=*p.matrix;
     auto k=a.in,n=a.out;
     if (!rows || rows>(n==vocabulary?readoutCapacity:capacity)) throw std::out_of_range("linear tile rows");
     fits(x,4ull*k*rows);
     const uint32_t stride=outputStride?outputStride:n;
     if (stride<n || (stride!=n && (a.scaleGroup || rows>32))) throw std::invalid_argument("invalid projection stride");
-    if (ring && !fitsRing(p,rows)) throw std::invalid_argument("no ring output for this projection");
-    if (!ring) fits(y,4ull*((rows-1ull)*stride+n));
+    fits(y,4ull*((rows-1ull)*stride+n));
     if (a.scaleGroup) {
         if (a.scaleGroup!=128 || n%8) throw std::invalid_argument("router groups");
         auto tile=policy.router(rows,k,n);
@@ -152,19 +163,13 @@ void Products::linear(CommandGraph &graph,const Projection &p,MetalBuffer x,Meta
     } else {
         graph.add("trunk/t_xprep",{x,p.suh,xp},DispatchSize{k/128,r,1},DispatchSize{32,1,1});
         graph.parameterAt(2,tp); graph.specialize(fc);
-        const bool fusedRing=ring && tile.fused;
-        if (fusedRing) tp[6]=ring->slot;
-        std::vector<MetalBuffer> args{xp,p.tiles,fusedRing?ring->keys:tile.fused?y:partial};
+        std::vector<MetalBuffer> args{xp,p.tiles,tile.fused?y:partial};
         if (tile.fused) args.push_back(p.svh);
-        if (fusedRing) args.push_back(ring->values);
-        graph.add(fusedRing?"trunk/tf16_ring_64_16":"trunk/"+tile.function,std::move(args),
+        graph.add("trunk/"+tile.function,std::move(args),
                   DispatchSize{tile.fused?n/128:n/tile.width,r/tile.rows,ns},DispatchSize{tile.fused?256u:32u,1,1});
         graph.parameterAt(2,tp); graph.specialize(fc);
         if (!tile.fused) {
-            if (ring) tp[6]=ring->slot;
-            graph.add(ring?"trunk/t_xout_ring":"trunk/t_xout",
-                      ring?std::vector<MetalBuffer>{partial,p.svh,ring->keys,ring->values}:std::vector<MetalBuffer>{partial,p.svh,y},
-                      DispatchSize{n/a.blockOut,rows,1},DispatchSize{32,1,1});
+            graph.add("trunk/t_xout",{partial,p.svh,y},DispatchSize{n/a.blockOut,rows,1},DispatchSize{32,1,1});
             graph.parameterAt(2,tp); graph.specialize(fc);
         }
     }
@@ -313,11 +318,8 @@ void Products::slots(CommandGraph &graph,const std::string &prefix,const prefetc
         graph.specialize(fc);
     }
     auto prep=[&](const std::string &name,const MetalBuffer &src) {
-        std::vector<MetalBuffer> args{src,run.ids,b.descriptors,run.addresses,act};
-        if (run.listed) args.push_back(run.listed);
-        graph.add(prefix+name+(run.listed?"_at":""),std::move(args),DispatchSize{hidden/128,slots,1},DispatchSize{32,1,1});
+        graph.add(prefix+name,{src,run.ids,b.descriptors,run.addresses,act},DispatchSize{hidden/128,slots,1},DispatchSize{32,1,1});
         graph.specialize(fc);
-        if (run.listGrid.buffer) graph.indirect(run.listGrid);
     };
     auto multiply=[&](bool down) {
         auto op=prefix+(down?"e_down_":"e_gu_")+policy.product(tile);
@@ -348,91 +350,243 @@ void Products::sums(CommandGraph &graph,const std::string &prefix,const prefetch
     graph.specialize(tile.constants);
 }
 
-std::optional<Products::Parts> Products::parts(uint32_t layer,std::span<const PrefillTiles::Tile> tiles) const {
-    if (tiles.empty() || tiles.size()>kPartTiles) return std::nullopt;
-    Parts result;
-    uint64_t widest=0;
-    for (const auto &t:tiles) {
-        const auto tile=policy.expert(layer,t.rows);
-        const uint64_t slot=4ull*hidden*t.rows*HY4_TOP_K;
-        result.tiles.push_back({t.first,t.rows,result.partials});
-        result.partials+=slot*tile.constants[1];
-        widest=std::max(widest,2*slot*tile.constants[0]);
-    }
-    if (result.partials+widest>product.sizeBytes()) return std::nullopt;
-    return result;
+namespace {
+// How an expert's `left` picks go on: the class of the next tile, the picks it takes and the slots it needs.
+struct Cut { uint32_t c,take,need; };
+// The GPU's seconds for a tile of an expert (MEASURED on an M4 Pro of 20 cores, a product with 1,536 x 1,536 weights): by class without and with
+// rows beside it, and tails of 1 to 4 rows.
+constexpr double kTileTimes[3][2]{{11.95e-6,11.95e-6},{6.30e-6,7.64e-6},{5.28e-6,6.06e-6}},kTailTimes[4]{2.88e-6,3.00e-6,3.24e-6,3.75e-6};
+double tileSeconds(const Cut &t,uint32_t rows,uint32_t channels,uint32_t width) {
+    return (rows ? kTileTimes[t.c][t.take>rows] : kTailTimes[std::min(t.take,4u)-1])*3*width*channels/(1536.*1536);
+}
 }
 
-void Products::divide(const prefetch::ExpertStore &store,uint32_t layer,const Parts &parts,const uint32_t *ids) const {
-    const auto &b=store.buffers(layer);
-    const auto *desc=static_cast<const format::ExpertDescriptor *>(b.descriptors.contents());
-    const auto *address=static_cast<const uint64_t *>(b.addresses.contents());
-    auto *early=static_cast<uint32_t *>(earlyIds.contents()),*late=static_cast<uint32_t *>(lateIds.contents());
-    auto *listed=static_cast<uint32_t *>(lateSlots.contents()),*grid=static_cast<uint32_t *>(partGrids.contents());
-    for (const auto &part:parts.tiles) {
-        const auto tile=policy.expert(layer,part.rows);
-        const uint32_t base=part.first*HY4_TOP_K,window=part.rows*HY4_TOP_K/tile.bins,stride=groupStride(tile,window);
-        // A part without a slot keeps one group and one slot in its grids, both empty.
-        uint32_t count=0;
-        std::array<uint32_t,2> made{1,1};
-        for (uint32_t bin=0;bin<tile.bins;++bin) {
-            std::array<uint16_t,HY4_EXPERTS> picked{};
-            std::array<uint32_t,2> in{};
-            for (uint32_t slot=bin*window;slot<(bin+1)*window;++slot) {
-                const uint32_t e=ids[base+slot];
-                const bool live=e<HY4_EXPERTS && desc[e][1],resident=live && address[e];
-                early[base+slot]=resident?e:UINT32_MAX;
-                late[base+slot]=live && !resident?e:UINT32_MAX;
-                if (!live) continue;
-                if (!resident) listed[base+count++]=slot;
-                if (picked[e]++%tile.group==0) ++in[!resident];
+void Products::planPass(const prefetch::ExpertStore &store,uint32_t layer,std::span<const uint32_t> picks,
+                        uint32_t firstRow,bool late,const Points &points,const UnitPoints &unitPoints,const MetalBuffer &latents) const {
+    const uint32_t rows=picks.size()/HY4_TOP_K;
+    if (!rows || picks.size()%HY4_TOP_K || firstRow+rows>kPassRows) throw std::invalid_argument("invalid prompt pass");
+    const Batches form=points ? groupBatches(points->waves+NeuralExperts::kToOutputs) : passBatches(rows);
+    static_assert([] {
+        for (uint32_t r=NeuralExperts::kFewest;r<=kPassRows;++r) if (groupBatches(NeuralExperts::groups(r)).count<batchesOf(r,kGroupRoom)) return false;
+        return true;
+    }(),"the batches between the Neural Engine's waves hold whatever the rows pick, should all of it stay with the GPU");
+    const auto *desc=static_cast<const format::ExpertDescriptor *>(store.buffers(layer).descriptors.contents());
+    // The layer's table holds the experts resident when the load began, up to the next layer's.
+    const auto *resident=static_cast<const uint64_t *>(store.buffers(layer).addresses.contents());
+    std::array<uint32_t,HY4_EXPERTS> live{},ours{};   // 1 for the experts that there are, and for those that this half computes
+    for (uint32_t e=0;e<HY4_EXPERTS;++e) {
+        live[e]=desc[e][1]!=0;
+        ours[e]=live[e] && (resident[e]==0)==late;
+    }
+    // The picks in expert order, each expert's in row order (a counting sort).
+    std::array<uint32_t,HY4_EXPERTS+1> from{};
+    std::array<uint32_t,HY4_EXPERTS> counts{};
+    auto *masks=late ? nullptr : static_cast<uint32_t *>(passLive.contents())+firstRow;
+    for (uint32_t r=0;r<rows;++r) {
+        uint32_t mask=0;
+        for (uint32_t k=0;k<HY4_TOP_K;++k) if (const uint32_t e=picks[r*HY4_TOP_K+k];e<HY4_EXPERTS) {
+            mask|=live[e]<<k;
+            counts[e]+=ours[e];
+        }
+        if (masks) masks[r]=mask;
+    }
+    for (uint32_t e=0;e<HY4_EXPERTS;++e) from[e+1]=from[e]+counts[e];
+    thread_local std::vector<uint32_t> own;
+    if (!points) own.resize(from[HY4_EXPERTS]);
+    const auto sorted=points ? neural->sorted() : std::span<uint32_t>(own);
+    if (from[HY4_EXPERTS]) {
+        auto next=from;
+        for (uint32_t i=0;i<picks.size();++i) if (const uint32_t e=picks[i];e<HY4_EXPERTS && ours[e]) sorted[next[e]++]=firstRow*HY4_TOP_K+i;
+    }
+
+    const auto cut=[tailMost=policy.tailRows(layer)](uint32_t left) -> Cut {
+        if (left<=tailMost) return {kTail,left,left};
+        // By measured times: 16 rows take 0.53 of the time of 32, 8 rows 0.44, two more beside them 0.11 and 0.07, a tail 0.24 to 0.31.
+        const uint32_t take=left>18 && left<=16+tailMost ? 16 : std::min(left,kTileRows[0]),c=take>18 ? 0 : take>10 ? 1 : 2;
+        return {c,take,tileSlots(c)+(take>kTileRows[c] ? kSingles : 0)};
+    };
+    const auto seconds=[&](uint32_t e,const Cut &t) {return tileSeconds(t,kTileRows[t.c],desc[e][1],hidden);};
+    const auto alone=[&](uint32_t e,uint32_t n) {
+        const uint32_t full=n/kTileRows[0];
+        double sum=full*seconds(e,{0,kTileRows[0],0});
+        for (uint32_t left=n-full*kTileRows[0];left;) {const Cut t=cut(left); sum+=seconds(e,t); left-=t.take;}
+        return sum;
+    };
+    NeuralExperts::Share share;
+    const auto first=std::span<const uint32_t>(from).first(HY4_EXPERTS);
+    if (points) share=neural->plan(*points,layer,rows,counts,first,alone,unitPoints ? UnitExperts::kSaves : 0);
+    if (unitPoints) {
+        double gpu=0;
+        for (const double s:share.seconds) gpu+=s;
+        for (uint32_t e=0;e<HY4_EXPERTS;++e) if (counts[e]>share.taken[e]) gpu+=alone(e,counts[e]-share.taken[e]);
+        units->plan(*unitPoints,store,layer,counts,first,sorted,share.taken,gpu,alone,static_cast<const float *>(latents.contents()),
+                    static_cast<_Float16 *>(product.contents()));
+    }
+    uint32_t all=0;
+    double spent=0;
+    for (uint32_t e=0;e<HY4_EXPERTS;++e) {
+        const uint32_t left=counts[e]-share.taken[e];
+        if (!left) continue;
+        spent+=alone(e,left);
+        for (uint32_t n=left;n;) {const Cut t=cut(n); all+=t.need; n-=t.take;}
+    }
+    // Even batches; one that a tile does not fit leaves some slots. Between the Neural Engine's waves a group of steps takes as long as the Neural Engine
+    // for the evaluations that start with it, so that neither waits, but for a quarter of the time, which is spread evenly: two thirds of a batch's time
+    // go to group b + 1, for gate and up, and one to group b + 3, beside the steps for the waves.
+    constexpr uint32_t left=tileSlots(0)-1;
+    const uint32_t even=std::clamp(up(all,form.room-left),1u,form.count),room=points ? form.room : std::min(form.room,up(all,even)+left);
+    std::array<double,NeuralExperts::kGroups> until;
+    until.fill(std::numeric_limits<double>::infinity());
+    if (points && all) {
+        const double most=spent*(form.room-left)/all;
+        std::array<double,NeuralExperts::kGroups> part{};
+        double even=0;
+        for (const double s:share.beside) even+=s/(form.count+kPassSteps-1);
+        const auto level=[&](double time) {
+            double sum=0;
+            for (uint32_t b=0;b<form.count;++b) {
+                const double group=even>0 ? .75*share.beside[b+1]/even+.25 : 1;
+                part[b]=std::clamp(1.5*(time*group-share.seconds[b+1]-(b>=2 ? part[b-2]/3 : 0)),0.0,most);
+                sum+=part[b];
             }
-            for (uint32_t k=0;k<2;++k) if (in[k]) made[k]=bin*stride+in[k];
-        }
-        if (!count) listed[base+count++]=0;
-        const auto &fc=tile.constants;
-        const uint32_t items=fc[3]?1u:fc[2];
-        for (uint32_t k=0;k<2;++k,grid+=kGridWords) {
-            const std::array<uint32_t,kGridWords> words{hidden/128,count,1,up(hidden/16,items),made[k],fc[0],
-                                                        up(hidden/32,items),made[k],fc[1]};
-            std::copy(words.begin(),words.end(),grid);
-        }
+            return sum;
+        };
+        double low=0,high=4*(2*spent+*std::ranges::max_element(share.seconds));
+        for (uint32_t i=0;i<40;++i) {const double time=(low+high)/2; (level(time)<spent ? low : high)=time;}
+        level(high);
+        double sum=0;
+        for (uint32_t b=0;b+1<form.count;++b) until[b]=sum+=part[b];
     }
-}
 
-void Products::partProducts(CommandGraph &graph,const prefetch::ExpertStore &store,uint32_t layer,const Parts &parts,
-                            uint32_t index,bool late,MetalBuffer x) const {
-    const auto &part=parts.tiles.at(index);
+    const auto &part=passParts[late];
+    auto *tiles=static_cast<uint32_t *>(part.tiles.contents()),*slots=static_cast<uint32_t *>(part.picks.contents()),
+         *grids=static_cast<uint32_t *>(part.grids.contents());
+    struct Tile { uint32_t expert,slot,rows,height; };
+    static_assert(sizeof(Tile)==16);
+    thread_local std::array<std::vector<Tile>,kPassClasses> cuts;
+    for (auto &some:cuts) some.clear();
+    uint32_t batch=0,used=0;
+    // The batch's tiles, every class spread evenly, the tails over all of the batch, taller tiles over ever less of it: what runs last,
+    // while cores fall idle, is short.
+    const auto close=[&] {
+        if (batch>=form.count) throw std::logic_error("prompt pass batches");
+        auto *to=reinterpret_cast<Tile *>(tiles)+uint64_t{batch}*form.tiles();
+        std::array<uint32_t,kPassClasses> taken{},step{},due{};
+        uint32_t count=0;
+        for (uint32_t c=0;c<kPassClasses;++c) {
+            count+=cuts[c].size();
+            step[c]=cuts[c].empty() ? 0 : (1u<<30)/10*(10-kTail+c)/cuts[c].size();
+            due[c]=cuts[c].empty() ? UINT32_MAX : step[c]/2;
+        }
+        if (count>form.tiles()) throw std::logic_error("prompt pass tiles");
+        for (uint32_t i=0;i<count;++i) {
+            const uint32_t c=std::min_element(due.begin(),due.end())-due.begin();
+            to[i]=cuts[c][taken[c]++];
+            due[c]=taken[c]<cuts[c].size() ? due[c]+step[c] : UINT32_MAX;
+        }
+        // A batch without tiles keeps a record without rows, at which its threadgroups return.
+        if (!count) to[0]={};
+        const uint32_t units=hidden/32;   // a SIMD group takes 32 outputs
+        for (uint32_t s=0;s<kPassSteps;++s) {
+            auto *g=grids+3ull*(uint64_t{batch}*kPassSteps+s);
+            g[0]=!count ? 1 : s%2 ? up(units,kPassSgs) : hidden/128; g[1]=std::max(count,1u); g[2]=1;
+        }
+        ++batch;
+        used=0;
+        for (auto &some:cuts) some.clear();
+    };
+    // A batch ends when it is full, or its time is up and the later ones have room for the rest.
+    double sum=0;
+    for (uint32_t e=0;e<HY4_EXPERTS;++e)
+        for (uint32_t at=from[e]+share.taken[e];at<from[e+1];) {
+            const Cut t=cut(from[e+1]-at);
+            const double cost=points ? seconds(e,t) : 0;
+            while (batch+1<form.count && sum+cost/2>until[batch] && all<=uint64_t{form.count-batch-1}*(form.room-left)) close();
+            if (used+t.need>room) close();
+            std::copy_n(sorted.begin()+at,t.take,slots+uint64_t{batch}*form.room+used);
+            cuts[t.c].push_back({e,used,t.take,kTileRows[t.c]});
+            used+=t.need;
+            all-=t.need;
+            sum+=cost;
+            at+=t.take;
+        }
+    close();
+    while (batch<form.count) close();
+}
+void Products::passStep(CommandGraph &graph,const prefetch::ExpertStore &store,uint32_t layer,bool late,const Batches &form,uint32_t batch,PassStep step,
+                        const MetalBuffer &x,const MetalBuffer &in,const MetalBuffer &act) const {
+    static constexpr std::array<const char *,kPassSteps> names{"e_in","e_act","e_had","e_out"};
     const auto &b=store.buffers(layer);
-    const auto tile=policy.expert(layer,part.rows);
-    const uint32_t slots=part.rows*HY4_TOP_K;
-    const uint64_t at=4ull*part.first*HY4_TOP_K,grids=4ull*kGridWords*(2*index+late);
-    fits(x,4ull*part.rows*hidden);
-    Run run{.ids=backend->view(late?lateIds:earlyIds,at,4ull*slots),.addresses=late?store.loadAddresses():b.addresses,.x=x,
-            .partials=backend->view(product,parts.partials,8ull*slots*hidden*tile.constants[0]),
-            .outputs=backend->view(product,part.outputs,4ull*slots*hidden*tile.constants[1])};
-    if (late) {
-        run.listed=backend->view(lateSlots,at,4ull*slots);
-        run.listGrid={partGrids,grids};
+    const auto &addresses=late ? store.loadAddresses() : b.addresses;
+    const auto &part=passParts[late];
+    const auto name="experts/"+std::to_string(layer)+"/"+names[step];
+    const auto tiles=backend->view(part.tiles,16ull*batch*form.tiles(),16ull*form.tiles());
+    const auto picks=backend->view(part.picks,4ull*batch*form.room,4ull*form.room);
+    const DispatchSize moves{128,1,1},products{32*kPassSgs,1,1},grid{1,1,1};
+    if (step==Inputs) graph.add(name,{addresses,tiles,x,in,b.descriptors,picks},grid,moves);
+    else if (step==Activations) graph.add(name,{addresses,tiles,in,act,b.descriptors,b.items},grid,products);
+    else if (step==Transform) graph.add(name,{tiles,act,in,b.descriptors},grid,moves);
+    else graph.add(name,{addresses,tiles,in,product,b.descriptors,b.items,picks},grid,products);
+    graph.specialize(policy.passConstants);
+    graph.indirect(metal::IndirectGrid{part.grids,12ull*(uint64_t{batch}*kPassSteps+step)});
+}
+void Products::passProducts(CommandGraph &graph,const prefetch::ExpertStore &store,uint32_t layer,MetalBuffer x,
+                            uint32_t firstRow,uint32_t rows,bool late,const Amid &amid,const Points &points) const {
+    if (!rows || firstRow+rows>kPassRows) throw std::out_of_range("prompt pass rows");   // the last layer may go on with few
+    fits(x,4ull*(firstRow+rows)*hidden); fits(product,2ull*(firstRow+rows)*HY4_TOP_K*hidden);
+    for (const auto &a:passSlots) fits(a,passBytes());
+    if (points) {
+        // Batch b's steps run in groups b to b + 3, beside those of three others and of the Neural Engine's waves.
+        const uint32_t groups=points->waves+NeuralExperts::kToOutputs;
+        const Batches form=groupBatches(groups);
+        const auto &b=store.buffers(layer);
+        const auto slot=[&](const MetalBuffer &buffer,uint32_t batch) {
+            const uint64_t bytes=2ull*kGroupRoom*hidden;
+            return backend->view(buffer,batch%kPassSteps*bytes,bytes);
+        };
+        for (uint32_t g=0;g<groups;++g) {
+            neural->wait(graph,*points,g);
+            if (amid.wait && g==amid.group) amid.wait();
+            graph.together([&] {
+                for (const PassStep step:{Activations,Outputs,Inputs,Transform})
+                    if (g>=step && g-step<form.count) passStep(graph,store,layer,late,form,g-step,step,x,slot(passSlots[0],g-step),slot(passSlots[1],g-step));
+                neural->steps(graph,*points,g,layer,b,x,product);
+                if (amid.step && g==amid.group) amid.step();
+            });
+            NeuralExperts::end(graph,*points,g);
+            if (amid.then && g==amid.group) amid.then();
+        }
+        return;
     }
-    // A product without groups takes its slots one by one.
-    if (!tile.direct) {
-        run.gateGrid={partGrids,grids+12};
-        run.downGrid={partGrids,grids+24};
+    // Batches 2 i and 2 i + 1 are under way together, one step apart, so that a step that moves data runs beside the products
+    // of the other batch: between those it takes next to no time.
+    const Batches form=passBatches(rows);
+    const uint32_t batches=form.count,groups=(batches-1)/2*4+(batches-1)%2+kPassSteps;
+    for (uint32_t g=0;g<groups;++g) {
+        std::array<std::pair<uint32_t,PassStep>,3> now;
+        uint32_t steps=0;
+        for (uint32_t batch=0;batch<batches;++batch) {
+            const uint32_t from=batch/2*4+batch%2;
+            if (g>=from && g<from+kPassSteps) now.at(steps++)={batch,PassStep(g-from)};
+        }
+        std::sort(now.begin(),now.begin()+steps,[](auto &a,auto &b) {return a.second%2>b.second%2;});
+        graph.together([&] {
+            for (uint32_t k=0;k<steps;++k)
+                passStep(graph,store,layer,late,form,now[k].first,now[k].second,x,passSlots[2*(now[k].first%2)],passSlots[2*(now[k].first%2)+1]);
+        });
+        if (g!=amid.group) continue;
+        if (amid.wait) amid.wait();
+        if (amid.step) amid.step();
+        if (amid.then) amid.then();
     }
-    this->slots(graph,"experts/"+std::to_string(layer)+"/",b,layer,part.rows,run);
+}
+void Products::passSums(CommandGraph &graph,uint32_t layer,MetalBuffer weights,MetalBuffer out,uint32_t firstRow,uint32_t rows) const {
+    fits(weights,4ull*(firstRow+rows)*HY4_TOP_K); fits(out,4ull*(firstRow+rows)*hidden);
+    graph.add("experts/"+std::to_string(layer)+"/e_rows",{product,weights,passLive,backend->view(out,4ull*firstRow*hidden,4ull*rows*hidden)},
+              firstRow,DispatchSize{hidden/128,rows,1},DispatchSize{32,1,1});
+    graph.specialize(policy.passConstants);
 }
 
-void Products::partSums(CommandGraph &graph,const prefetch::ExpertStore &store,uint32_t layer,const Parts &parts,
-                        uint32_t index,MetalBuffer ids,MetalBuffer scores,MetalBuffer out) const {
-    const auto &part=parts.tiles.at(index);
-    const auto tile=policy.expert(layer,part.rows);
-    const uint32_t slots=part.rows*HY4_TOP_K;
-    fits(ids,4ull*slots); fits(scores,4ull*slots); fits(out,4ull*part.rows*hidden);
-    const Run run{.ids=ids,.addresses=store.loadAddresses(),.x=ids,.partials={},
-                  .outputs=backend->view(product,part.outputs,4ull*slots*hidden*tile.constants[1])};
-    sums(graph,"experts/"+std::to_string(layer)+"/",store.buffers(layer),layer,part.rows,run,scores,out,false,{});
-}
 // whether linear() can run this projection at `rows` with the tile the policy gives now (its scratch is
 // sized by the rule's tiles; a measured alternative must fit the same buffers, so the memory plan is unchanged).
 bool Products::fitsLinear(const Projection &p,uint32_t rows) const {

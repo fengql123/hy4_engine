@@ -74,9 +74,7 @@ struct WeightPolicy {
     if (tail==0 || tail>trunkTail) return (rows+7)/8*8;
     return (rows+step-1)/step*step;
   }
-  static bool packedKV(uint32_t rows) {
-    return rows==1 || rows==2 || rows==4 || rows==8 || (rows>=5 && rows<=7);
-  }
+  static bool packedKV(uint32_t rows) { return rows>=1 && rows<=kvbRows; }
   bool matrixVerify(uint32_t k,uint32_t n,uint32_t rows) const {
     if (rows==7) {
       if ((k==1024 && n>=8192) || (k==1536 && n==3072) || (k==3072 && n==1536) ||
@@ -144,6 +142,10 @@ struct WeightPolicy {
     return {direct,narrow,small,direct?1u:small?4u:8u,bins,
             {1,early && small?2u:1u,kil?4u:2u,uint32_t(kil)}};
   }
+  // The most rows a prompt pass's tail of an expert leaves to the scalar product; more pad a tile of 8.
+  static uint32_t tailRows(uint32_t layer) {return layer>=27 && layer<=37?3u:4u;}
+  // Function constants of a prompt pass's expert kernels: whole inputs, SIMD groups a threadgroup, an item each.
+  static constexpr std::array<uint32_t,4> passConstants{1,1,2,0};
   const char *product(const ExpertTile &t) const {
     return t.direct?"one":t.shortProduct?"short":"m8";
   }

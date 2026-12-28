@@ -5,111 +5,12 @@
 //   y[r][o] = sum_i x[r][i] W[o][i],  W^T = H_ob_cols( suh * H128_rows( Y ) ) * svh
 //   computed as  y = svh * H_ob( Y^T . half( H128(x * suh) / sqrt128 ) ) / sqrt(ob) * CODE_SCALE
 // o_proj ('heads') and lm_head ('out_chunk') use the same kernel: their storage and per-column math are unchanged.
+#include "metal/kernels/hy4/codes.h"
 #include "metal/kernels/hy4/draw.h"
+#include "metal/kernels/hy4/activation.h"
+#include "metal/kernels/hy4/pack.h"
 #include <metal_stdlib>
 using namespace metal;
-
-constant uint FC_N [[function_constant(0)]];       // n = 16 x bits, plus optional code id
-constant uint FC_MULT [[function_constant(1)]];    // spec1_mult
-constant uint FC_MASK [[function_constant(2)]];    // spec1_mask
-constant uint FC_OB [[function_constant(3)]];      // out_had_block: 128 or 64
-// The low byte holds n. The next two bits select SPEC1, PAIR or QUAD.
-constant uint FC_LAYOUT [[function_constant(4)]]; // low byte window, high byte rotation
-constant uint FC_MASK1 [[function_constant(5)]];
-constant uint FC_FACTOR [[function_constant(6)]]; // binary32 bits
-constant uint RATE_CODE = is_function_constant_defined(FC_N) ? FC_N : 80u;
-constant uint NHW = RATE_CODE & 255u;
-constant uint FAMILY = RATE_CODE >> 8u;
-constant uint LAYOUT = is_function_constant_defined(FC_LAYOUT) ? FC_LAYOUT : 16u;
-constant uint WINDOW = LAYOUT & 255u;
-constant uint ROT = LAYOUT >> 8u;
-constant uint MASK1 = is_function_constant_defined(FC_MASK1) ? FC_MASK1 : 0u;
-constant float CODE_SCALE = is_function_constant_defined(FC_FACTOR) ? as_type<float>(FC_FACTOR)
-                                                                   : 4096.0f;
-constant uint HMULT = is_function_constant_defined(FC_MULT) ? FC_MULT : 0x80040719u;
-constant uint HMASK = is_function_constant_defined(FC_MASK) ? FC_MASK : 0x8ff08ff8u;
-constant uint OB = is_function_constant_defined(FC_OB) ? FC_OB : 128u;
-constant uint TW = NHW / 2u;                       // u32 words per 16x16 tile
-constant uint WMASK = 0xFFFFu;
-constant constexpr float PSC = 0.08838834764831845f;
-
-// fin is the dense output stride in floats, or the draft ranking unit for draft_batch.
-struct TP { uint K; uint N; uint KS; uint nsplit; uint CH; uint CG; uint fin; uint rows; };
-static inline float ldx(const device uchar* x, size_t i) {
-  return ((const device float*)x)[i];
-}
-
-static inline uint funnel(uint late, uint early, uint s) { return uint(((ulong(early) << 32u) | ulong(late)) >> s); }
-static inline float4 h128(float4 v, uint lane) {
-  for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
-    const float4 p = simd_shuffle_xor(v, bit);
-    v = (lane & bit) == 0u ? v + p : p - v;
-  }
-  const float s0 = v.x + v.y, s1 = v.x - v.y, s2 = v.z + v.w, s3 = v.z - v.w;
-  return float4(s0 + s2, s1 + s3, s0 - s2, s1 - s3);
-}
-static inline float2 h64(float2 v, uint lane) {
-  for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
-    const float2 p = simd_shuffle_xor(v, bit);
-    v = (lane & bit) == 0u ? v + p : p - v;
-  }
-  return float2(v.x + v.y, v.x - v.y);
-}
-// one OB-column block: values at pr[32 i] (i < OB/32) -> y (H_ob / sqrt(ob) * 4096 * svh)
-static inline void out_block(const threadgroup float* pr, uint lane, uint ob, device float* yr, const device half* svh) {
-  if (OB == 64u) {
-    const float2 v = h64(float2(pr[0], pr[32]), lane) * (0.125f * CODE_SCALE);
-    yr[0] = v.x * float(svh[ob]); yr[32] = v.y * float(svh[ob + 32u]);
-  } else {
-    const float4 v = h128(float4(pr[0], pr[32], pr[64], pr[96]), lane) * (PSC * CODE_SCALE);
-    yr[0] = v.x * float(svh[ob]); yr[32] = v.y * float(svh[ob + 32u]);
-    yr[64] = v.z * float(svh[ob + 64u]); yr[96] = v.w * float(svh[ob + 96u]);
-  }
-}
-
-struct W3 { uint a; uint b; uint c; };
-static inline W3 load3(const device uint* t, uint lane) {
-  W3 w;
-  const uint E = TW * (lane + 1u);
-  const uint last = (E - 1u) >> 5u;
-  const uint p1 = last == 0u ? TW - 1u : last - 1u;
-  const uint p2 = p1 == 0u ? TW - 1u : p1 - 1u;
-  w.a = t[last]; w.b = t[p1]; w.c = t[p2];
-  return w;
-}
-// the lane's 8 weights of a tile (f16 half-sums; PERM positions 8 lane .. 8 lane + 7) as four half2:
-// d[0] = rows r0, r0+1 col c0; d[1] = rows r0+8, r0+9 col c0; d[2], d[3] the same at col c0+8
-static inline void decode3(W3 w, uint lane, thread half2* d) {
-  const uint s = (0u - TW * (lane + 1u)) & 31u;
-  if (FAMILY >= 2u) {
-    const uint dim = FAMILY == 2u ? 2u : 4u;
-    const uint span = TW - (NHW * dim / 16u) + WINDOW;
-    const uint mask = 0xffffffffu >> (32u - WINDOW);
-    // Aligned ends can use two words. Otherwise align both 32-bit halves.
-    const ulong v = span <= 32u + (TW & (0u-TW))
-        ? ((ulong(w.b) << 32u) | w.a) >> s
-        : (ulong(funnel(w.b,w.c,s)) << 32u) | funnel(w.a,w.b,s);
-    #pragma clang loop unroll(full)
-    for (uint j=0; j<8u/dim; ++j) {
-      const uint offset = TW - ((j+1u)*dim*NHW/16u);
-      const uint c = uint(v >> offset);
-      const uint p = (c & mask) * HMULT;
-      const uint b = FAMILY == 2u ? p << 3u : rotate(p,ROT);
-      const half4 h = as_type<half4>(uint2(p & HMASK,b & MASK1));
-      if (FAMILY == 2u) d[j] = h.xz + h.yw;
-      else { d[2u*j] = h.xy; d[2u*j+1u] = h.zw; }
-    }
-    return;
-  }
-  // QTIP uses a 16-bit window at five or six bits per weight.
-  uint cw[8];
-  const ulong v = (ulong(funnel(w.b, w.c, s)) << 32u) | ulong(funnel(w.a, w.b, s));
-  for (uint j = 0u; j < 8u; ++j) cw[j] = uint(v >> (TW - (((j + 1u) * NHW) >> 4u))) & WMASK;
-  for (uint j = 0u; j < 4u; ++j) {
-    const half4 h = as_type<half4>(uint2(cw[2*j],cw[2*j+1])*HMULT & HMASK);
-    d[j] = h.xz + h.yw;
-  }
-}
 
 constant constexpr uint PREPH = 4096;
 template <uint R, uint KPH, bool STAGED=false>
@@ -425,6 +326,151 @@ kernel void t_xprep(const device float *x [[buffer(0)]], const device half *suh 
   for (uint i = 0; i < 4; i++) xp[(k + 32u*i)*P.KS + r] = half(v[i]);
 }
 
+// The prepared inputs of a prompt pass lie by 32 rows in the form of hy4/pack.h, [rows / 32][K / 16][2][32], and beside them the factors
+// back, [rows / 32][K / 16][2][4]: a group of 8 rows of them. The sums take 16 inputs, not the 32 of the experts' tiles: with 32 the rows of a
+// pass, all of which go through these matrices, are further from BF16 than with the Neural Engine's int8 inputs.
+static inline void put_group(device float4 *xp, device half4 *by, constant TP& P, uint k, uint group, thread const float4 (&v)[4][2], uint lane) {
+  const size_t before = size_t(group / 4u) * P.K;
+  put_pairs<32, 16>(xp + before * 4u, by + before / 2u, k, group % 4u, 127.0f, v, lane);
+}
+// t_xprep of the same rows for up to three projections (P.nsplit). Grid (K / 128, rows / 8).
+template <typename X>
+kernel void t_prep(const device X *x [[buffer(0)]], const device half *su0 [[buffer(1)]], const device half *su1 [[buffer(2)]],
+                   const device half *su2 [[buffer(3)]], device float4 *xp0 [[buffer(4)]], device float4 *xp1 [[buffer(5)]],
+                   device float4 *xp2 [[buffer(6)]], device half4 *by0 [[buffer(7)]], device half4 *by1 [[buffer(8)]],
+                   device half4 *by2 [[buffer(9)]], constant TP& P [[buffer(10)]],
+                   uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+  const uint k = tg.x * 128u + lane, r0 = tg.y * 8u;
+  const uint4 at = k + uint4(0u, 32u, 64u, 96u);
+  EACH(q, 3u) if (q < P.nsplit) {
+    const device half *su = q == 0u ? su0 : q == 1u ? su1 : su2;
+    const float4 s = float4(su[at.x], su[at.y], su[at.z], su[at.w]);
+    float4 out[4][2];
+    EACH(j, 8u) {
+      float4 v = 0.0f;
+      if (r0 + j < P.rows) {
+        const device X *p = x + size_t(r0 + j) * P.K;
+        v = float4(p[at.x], p[at.y], p[at.z], p[at.w]);
+      }
+      v = h128(v * s, lane) * PSC;
+      EACH(i, 4u) out[i][j / 4u][j % 4u] = v[i];
+    }
+    put_group(q == 0u ? xp0 : q == 1u ? xp1 : xp2, q == 0u ? by0 : q == 1u ? by1 : by2, P, tg.x * 128u, tg.y, out, lane);
+  }
+}
+#define PREP(NAME, X) template [[host_name(NAME)]] kernel void t_prep<X>(const device X *, const device half *, const device half *, \
+  const device half *, device float4 *, device float4 *, device float4 *, device half4 *, device half4 *, device half4 *, constant TP&, uint2, uint);
+PREP("t_prep", float) PREP("t_prep_half", half)
+
+// The embeddings of tokens, each different one made once: a token's row of the transposed matrix is the transpose of its product, applied to a
+// one-hot vector. A SIMD group decodes 128 inputs of the token's block of 128 outputs. It adds the outputs, each with its sign in the output
+// transform, then transforms the inputs. tokens: (token, end of its rows in `rows`). p: inputs, outputs, streams a row.
+// Grid (inputs / 1024, tokens) x 8 SIMD groups.
+template <typename X>
+kernel void t_embed(const device uint *tiles [[buffer(0)]], const device half *suh [[buffer(1)]], const device half *svh [[buffer(2)]],
+                    const device uint2 *tokens [[buffer(3)]], const device uint *rows [[buffer(4)]], device X *out [[buffer(5)]],
+                    constant uint4 &p [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                    uint lane [[thread_index_in_simdgroup]]) {
+  const uint block = 8u * tg.x + sg, token = tokens[tg.y].x, sign = token % 128u, at = 128u * block + lane;
+  if (at >= p.x) return;
+  // Output c counts by the parity of c & sign. A lane decodes the outputs lane / 4 + {0, 8} of a tile.
+  const float near = popcount(lane / 4u & sign) % 2u ? -1.0f : 1.0f, far = sign & 8u ? -near : near;
+  float4 sum[8];   // of the inputs 16 t + 2 (lane % 4) + {0, 1, 8, 9}
+  #pragma clang loop unroll(disable)
+  for (uint t = 0u; t < 8u; ++t) {
+    const device uint *w = tiles + (size_t(8u * block + t) * (p.y / 16u) + token / 128u * 8u) * TW;
+    float4 all = 0.0f;
+    EACH(a, 8u) {
+      half2 d[4];
+      decode3(load3(w + a * TW, lane), lane, d);
+      const float4 v = float4(float2(d[0]), float2(d[1])) * near + float4(float2(d[2]), float2(d[3])) * far;
+      all += popcount(a & sign >> 4u) % 2u ? -v : v;
+    }
+    for (ushort bit = 4u; bit <= 16u; bit <<= 1u) all += simd_shuffle_xor(all, bit);
+    sum[t] = all;
+  }
+  float4 v;
+  EACH(a, 4u) {
+    const ushort from = lane % 8u / 2u;
+    const float4 x = simd_shuffle(sum[2u * a], from), y = simd_shuffle(sum[2u * a + 1u], from);
+    v[a] = (lane < 16u ? x : y)[lane % 2u + 2u * (lane / 8u % 2u)];
+  }
+  v = h128(v, lane) * float4(suh[at], suh[at + 32u], suh[at + 64u], suh[at + 96u]) * (CODE_SCALE / 128.0f * float(svh[token]));
+  for (uint i = tg.y ? tokens[tg.y - 1u].y : 0u; i < tokens[tg.y].y; ++i)
+    for (uint s = 0u; s < p.z; ++s) {
+      device X *to = out + size_t(rows[i] * p.z + s) * p.x + at;
+      EACH(a, 4u) to[32u * a] = X(v[a]);
+    }
+}
+#define EMBED(NAME, X) template [[host_name(NAME)]] kernel void t_embed<X>(const device uint *, const device half *, const device half *, \
+    const device uint2 *, const device uint *, device X *, constant uint4 &, uint2, uint, uint);
+EMBED("t_embed", float) EMBED("t_embed_half", half)
+
+// The inputs of a gated block's down product, from half rows of gate and up: silu(gate) up, then as t_prep.
+kernel void t_gateprep(const device half *gate [[buffer(0)]], const device half *up [[buffer(1)]], const device half *suh [[buffer(2)]],
+                       device float4 *xp [[buffer(3)]], device half4 *by [[buffer(4)]], constant TP& P [[buffer(5)]],
+                       uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+  const uint k = tg.x * 128u + lane, r0 = tg.y * 8u;
+  const uint4 at = k + uint4(0u, 32u, 64u, 96u);
+  const float4 s = float4(suh[at.x], suh[at.y], suh[at.z], suh[at.w]);
+  float4 out[4][2];
+  EACH(j, 8u) {
+    float4 v = 0.0f;
+    if (r0 + j < P.rows) {
+      const device half *g = gate + size_t(r0 + j) * P.K, *u = up + size_t(r0 + j) * P.K;
+      const float4 a = float4(g[at.x], g[at.y], g[at.z], g[at.w]), b = float4(u[at.x], u[at.y], u[at.z], u[at.w]);
+      v = a * float4(hy4Sigmoid(a.x), hy4Sigmoid(a.y), hy4Sigmoid(a.z), hy4Sigmoid(a.w)) * b;
+    }
+    v = h128(v * s, lane) * PSC;
+    EACH(i, 4u) out[i][j / 4u][j % 4u] = v[i];
+  }
+  put_group(xp, by, P, tg.x * 128u, tg.y, out, lane);
+}
+
+// o_proj's inputs, from half rows: t3_premix (hy4cd_premix.metal) and t_prep in one. The mix over the G blocks of 128 inputs a
+// group takes is a Hadamard matrix / sqrt(G): log2 G steps of sums and differences. A thread takes a row of a column, then every
+// SIMD group the 8 rows of a block. Grid (rows / 8, K / (128 G)) x 1024.
+template <uint G>
+kernel void t_mixprep(const device half *x [[buffer(0)]], const device float *s0 [[buffer(1)]], const device uint *perm [[buffer(2)]],
+                      const device half *suh [[buffer(3)]], device float4 *xp [[buffer(4)]], device half4 *by [[buffer(5)]],
+                      constant TP& P [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
+                      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup half mixed[8][G][128];
+  const float scale = G == 16u ? 0.25f : G == 4u ? 0.5f : 0.35355339059327373f;
+  const uint row = tg.x * 8u + t / 128u, first = tg.y * G, column = t % 128u;
+  float v[G];
+  #pragma clang loop unroll(full)
+  for (uint m = 0; m < G; m++) {
+    const uint q = perm[first + m] * 128u + column;
+    v[m] = row < P.rows ? float(x[size_t(row) * P.K + q]) * s0[q] : 0.0f;
+  }
+  #pragma clang loop unroll(full)
+  for (uint step = 1u; step < G; step <<= 1u)
+    #pragma clang loop unroll(full)
+    for (uint m = 0; m < G; m++) if (!(m & step)) {
+      const float a = v[m], b = v[m + step];
+      v[m] = a + b; v[m + step] = a - b;
+    }
+  #pragma clang loop unroll(full)
+  for (uint m = 0; m < G; m++) mixed[t / 128u][m][column] = half(v[m] * scale);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg >= G) return;
+  const uint k = (first + sg) * 128u + lane;
+  const float4 s = float4(suh[k], suh[k + 32u], suh[k + 64u], suh[k + 96u]);
+  float4 out[4][2];
+  #pragma clang loop unroll(full)
+  for (uint j = 0; j < 8u; j++) {
+    const threadgroup half *u = mixed[j][sg] + lane;
+    const float4 z = h128(float4(u[0], u[32], u[64], u[96]) * s, lane) * PSC;
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < 4u; i++) out[i][j / 4u][j % 4u] = z[i];
+  }
+  put_group(xp, by, P, (first + sg) * 128u, tg.x, out, lane);
+}
+#define MIXPREP(G) template [[host_name("t_mixprep_" #G)]] kernel void t_mixprep<G>(const device half*, const device float*, \
+  const device uint*, const device half*, device float4*, device half4*, constant TP&, uint2, uint, uint, uint);
+MIXPREP(4) MIXPREP(8) MIXPREP(16)
+
 // W^T * X^T using the M4 fragment coordinates in exl3/project_rows.zig.
 // A simdgroup owns a 32-output stripe and R rows. Each 16x16 code tile
 // produces four half8x8 fragments, reused for every 8-row block in registers.
@@ -609,45 +655,25 @@ X8_TR(8) X8_TR(10) X8_TR(12) X8_TR(14) X8_TR(16) X8_TR(18) X8_TR(20) X8_TR(22) X
 X8_TR(30) X8_TR(32)
 
 // One simdgroup owns a complete output Hadamard, after f32 split reduction.
+template <typename Y>
 kernel void t_xout(const device float *part [[buffer(0)]], const device half *svh [[buffer(1)]],
-                   constant TP& P [[buffer(2)]], device float *y [[buffer(3)]],
+                   constant TP& P [[buffer(2)]], device Y *y [[buffer(3)]],
                    uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
   uint c = tg.x*OB + lane, r = tg.y;
   const device float *p = part + size_t(r)*P.N + c;
   float4 v = 0.0f;
-  for (uint s=0; s<P.nsplit; s++,p+=P.KS*P.N) {
+  for (uint s=0; s<P.nsplit; s++,p+=(P.CG?P.CG:P.KS)*P.N) {
     v.x += p[0]; v.y += p[32];
     if (OB == 128u) { v.z += p[64]; v.w += p[96]; }
   }
   if (OB == 128u) v = h128(v,lane) * (PSC * CODE_SCALE);
   else v.xy = h64(v.xy,lane) * (0.125f * CODE_SCALE);
-  for (uint i=0; i<OB/32u; i++) y[size_t(r)*(P.fin?P.fin:P.N) + c+32*i] = v[i]*float(svh[c+32*i]);
+  for (uint i=0; i<OB/32u; i++) y[size_t(r)*(P.fin?P.fin:P.N) + c+32*i] = Y(v[i]*float(svh[c+32*i]));
 }
-// t_xout of the kv_b product of tokens' cached latents, into the window ring (hy4/window.metal): a head's 448 outputs are a
-// token's 192 key and 256 value components, row r is ring slot (P.fin + r) & 1023. keys [heads][1024][192], values [heads][1024][256].
-kernel void t_xout_ring(const device float *part [[buffer(0)]], const device half *svh [[buffer(1)]],
-                        constant TP& P [[buffer(2)]], device half *keys [[buffer(3)]], device half *values [[buffer(4)]],
-                        uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-  uint c = tg.x*OB + lane, r = tg.y;
-  const device float *p = part + size_t(r)*P.N + c;
-  float4 v = 0.0f;
-  for (uint s=0; s<P.nsplit; s++,p+=P.KS*P.N) {
-    v.x += p[0]; v.y += p[32];
-    if (OB == 128u) { v.z += p[64]; v.w += p[96]; }
-  }
-  if (OB == 128u) v = h128(v,lane) * (PSC * CODE_SCALE);
-  else v.xy = h64(v.xy,lane) * (0.125f * CODE_SCALE);
-  const size_t slot = (P.fin + r) & 1023u;
-  for (uint i=0; i<OB/32u; i++) {
-    const uint o = c+32*i, h = o/448u, j = o%448u;
-    const half y = half(v[i]*float(svh[o]));
-    if (j < 192u) keys[(size_t(h)*1024u + slot)*192u + j] = y;
-    else values[(size_t(h)*1024u + slot)*256u + j-192u] = y;
-  }
-}
-
-template <uint M, uint N>
-kernel void r10mma(const device float* x [[buffer(0)]], const device char* q [[buffer(1)]], const device float* sc [[buffer(2)]],
+template [[host_name("t_xout")]] kernel void t_xout<float>(const device float *, const device half *, constant TP&, device float *, uint2, uint);
+template [[host_name("t_xout_half")]] kernel void t_xout<half>(const device float *, const device half *, constant TP&, device half *, uint2, uint);
+template <uint M, uint N, typename X>
+kernel void r10mma(const device X* x [[buffer(0)]], const device char* q [[buffer(1)]], const device float* sc [[buffer(2)]],
                      device float* y [[buffer(3)]], constant GP& P [[buffer(4)]],
                      uint3 t [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
   // X10. Raw signed bytes, F32 scales and X, no widened weight cache.
@@ -694,8 +720,10 @@ kernel void r10mma(const device float* x [[buffer(0)]], const device char* q [[b
       if(r+1<P.rows) y[(t.z*P.rows+r+1)*E+n0+i*8+fm]=acc[i][j].thread_elements()[1];
     }else simdgroup_store(acc[i][j],y+((t.z*P.rows+r0+j*8)*E+n0+i*8),E,ulong2(0),true);
 }
-#define X10R(M,N) template [[host_name("r10mma_" #M "_" #N)]] kernel void r10mma<M,N>(const device float*, const device char*, const device float*, device float*, constant GP&, uint3, uint);
-X10R(8,16) X10R(16,16) X10R(24,16) X10R(32,16)
+#define X10R(NAME,M,N,X) template [[host_name(NAME)]] kernel void r10mma<M,N,X>(const device X*, const device char*, const device float*, \
+  device float*, constant GP&, uint3, uint);
+#define X10RS(M,N) X10R("r10mma_" #M "_" #N,M,N,float) X10R("r10mma_" #M "_" #N "_half",M,N,half)
+X10RS(8,16) X10RS(16,16) X10RS(24,16) X10RS(32,16)
 kernel void r10sum(const device float4* p [[buffer(0)]], device float4* y [[buffer(1)]], constant GP& P [[buffer(2)]], uint i [[thread_position_in_grid]]) {
   const uint stride=P.rows*(P.N/4);
   if (i>=stride) return;
@@ -716,7 +744,7 @@ kernel void t_strip(const device half *xp [[buffer(0)]], const device uint *trel
   const uint kt0 = tg.z * P.CH;
   const uint stride = (P.N/16u)*TW;
   const device uint *w = trel + size_t(kt0)*stride + tg.x*TW;
-  const device half *b = xp + (kt0*16u+fm)*P.KS + r0;
+  const device half *b = xp + r0 + (kt0*16u+fm)*P.KS;
   simdgroup_matrix<float,8,8> acc[2][M];
   for (uint i=0; i<2; i++) for (uint m=0; m<M; m++)
     acc[i][m] = make_filled_simdgroup_matrix<float,8,8>(0.0f);
@@ -761,13 +789,10 @@ X14_STRIP(32) X14_STRIP(64)
 
 // X16. 8 adjacent 16-column stripes rendezvous in threadgroup memory.
 // Only the one-split path has all contributions available for h128.
-// RING: the kv_b product of tokens' cached latents into the window ring (hy4/window.metal) instead of dense rows: `part` is the
-// keys half [heads][1024][192], `values` half [heads][1024][256]; a head's 448 outputs are a token's 192 key and 256 value
-// components, row r is ring slot (P.fin + r) & 1023.
-template<uint R,uint T,bool RING>
+template<uint R,uint T>
 kernel void tf16(const device half *xp [[buffer(0)]], const device uint *trel [[buffer(1)]],
                    constant TP& P [[buffer(2)]], device float *part [[buffer(3)]],
-                   const device half *svh [[buffer(4)]], device half *values [[buffer(5)]],
+                   const device half *svh [[buffer(4)]],
                    uint3 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   constexpr uint M = R/8;
   const uint fm = ((lane>>2u)&4u) + ((lane>>1u)&3u);
@@ -777,7 +802,7 @@ kernel void tf16(const device half *xp [[buffer(0)]], const device uint *trel [[
   const uint kt0 = tg.z * P.CH;
   const uint stride = (P.N/16u)*TW;
   const device uint *w = trel + size_t(kt0)*stride + (tg.x*8u+sg)*TW;
-  const device half *b = xp + (kt0*16u+fm)*P.KS + r0;
+  const device half *b = xp + r0 + (kt0*16u+fm)*P.KS;
   simdgroup_matrix<float,8,8> acc[2][M];
   for (uint i=0; i<2; i++) for (uint m=0; m<M; m++)
     acc[i][m] = make_filled_simdgroup_matrix<float,8,8>(0.0f);
@@ -825,23 +850,77 @@ kernel void tf16(const device half *xp [[buffer(0)]], const device uint *trel [[
       // Finish exactly as in t_xout. Preserve the separate f32 scale rounding.
       volatile float4 scaled=h128(v,lane)*(PSC*CODE_SCALE);
       v=scaled;
-      if (!RING) {
-        for(uint a=0;a<4;a++) part[rr*P.N+c0+lane+32*a]=v[a]*float(svh[c0+lane+32*a]);
-      } else {
-        device half *keys=reinterpret_cast<device half *>(part);
-        const size_t slot=(P.fin+rr)&1023u;
-        for(uint a=0;a<4;a++) {
-          const uint o=c0+lane+32*a, h=o/448u, c=o%448u;
-          const half y=half(v[a]*float(svh[o]));
-          if (c<192u) keys[(size_t(h)*1024u+slot)*192u+c]=y;
-          else values[(size_t(h)*1024u+slot)*256u+c-192u]=y;
-        }
-      }
+      for(uint a=0;a<4;a++)
+        part[size_t(rr)*P.N+c0+lane+32*a]=v[a]*float(svh[c0+lane+32*a]);
     }
   }
 }
-template [[host_name("tf16_64_16")]] kernel void tf16<64,16,false>(const device half*,const device uint*,constant TP&,device float*,const device half*,device half*,uint3,uint,uint);
-template [[host_name("tf16_ring_64_16")]] kernel void tf16<64,16,true>(const device half*,const device uint*,constant TP&,device float*,const device half*,device half*,uint3,uint,uint);
+template [[host_name("tf16_64_16")]] kernel void tf16<64,16>(const device half*,const device uint*,constant TP&,device float*,const device half*,uint3,uint,uint);
+
+// The dense products of a prompt pass (hy4/pack.h): a SIMD group takes 32 outputs by 32 rows, or by the last 16, over P.CH blocks of 16
+// inputs. The weights are whole numbers of 2^-18 (QUAD) or 2^-17 (PAIR); those of SPEC1, sums of two halves, are rounded to 2^-17.
+constant float PASS_WHOLE = whole_at(FAMILY == 3u ? 18u : 17u);
+template <uint N>
+static inline void pass_sum(const device float4 *xp, const device half4 *by, const device uint *trel, constant TP& P, uint panel, uint3 tg, uint lane,
+                            thread half4 (&sum)[N][4]) {
+  const uint2 at = matrix_place(lane);
+  const uint g = 4u * at.x + at.y / 2u, stride = (P.N / 16u) * TW;
+  const size_t k0 = size_t(tg.z) * P.CH, block = size_t(tg.y) * (P.K / 16u) + k0;
+  const device uint *w = trel + k0 * stride + panel * TW;
+  const device float4 *b = xp + block * 64u + lane;
+  const device half4 *back = by + block * 8u + at.y / 2u;
+  EACH(p, N) EACH(a, 4u) sum[p][a] = 0.0h;
+  for (uint k = 0; k < P.CH; k++, w += stride, b += 64u, back += 8u) {
+    half4 v[2][2];
+    EACH(e, 2u) {
+      half2 d[4];
+      decode3(load3(w + e * TW, g), g, d);
+      EACH(i, 2u) { v[e][i] = half4(d[2u * i], d[2u * i + 1u]); if (FAMILY < 2u) v[e][i] = (v[e][i] + 0x1.8p-7h) - 0x1.8p-7h; }
+    }
+    Float8 acc[N][4];
+    add_pairs<N>(acc, v, b, true);
+    part_pairs<N>(sum, acc, back, PASS_WHOLE);
+  }
+}
+template <uint N>
+static inline void pass_part(const device float4 *xp, const device half4 *by, const device uint *trel, constant TP& P, device float *part, uint3 tg,
+                             uint lane) {
+  half4 v[N][4];
+  pass_sum<N>(xp, by, trel, P, 2u * tg.x, tg, lane, v);
+  const uint2 at = matrix_place(lane);
+  EACH(p, N) EACH(a, 4u) EACH(j, 4u)
+    part[(size_t(tg.z) * P.CG + tg.y * 32u + 16u * p + 2u * at.y + j) * P.N + tg.x * 32u + 8u * a + at.x] = float(v[p][a][j]) * (1.0f / PAIR_UNIT);
+}
+// The sums over one of P.nsplit parts of the inputs, P.CG rows apart, for t_xout. Grid (N / 32, rows / 32, splits) x 32.
+kernel void t_pass_part(const device float4 *xp [[buffer(0)]], const device uint *trel [[buffer(1)]], constant TP& P [[buffer(2)]],
+                        device float *part [[buffer(3)]], const device half4 *by [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]],
+                        uint lane [[thread_index_in_simdgroup]]) {
+  if (P.rows - tg.y * 32u > 16u) pass_part<2>(xp, by, trel, P, part, tg, lane); else pass_part<1>(xp, by, trel, P, part, tg, lane);
+}
+template <uint N>
+static inline void pass_rows_of(const device float4 *xp, const device half4 *by, const device uint *trel, constant TP& P,
+                                threadgroup half (&rows)[32][128], uint3 tg, uint sg, uint lane) {
+  half4 v[N][4];
+  pass_sum<N>(xp, by, trel, P, 8u * tg.x + 2u * sg, tg, lane, v);
+  const uint2 at = matrix_place(lane);
+  EACH(p, 2u) EACH(a, 4u) EACH(j, 4u) rows[16u * p + 2u * at.y + j][32u * sg + 8u * a + at.x] = p < N ? v[min(p, N - 1u)][a][j] : 0.0h;
+}
+// Four SIMD groups make 128 outputs of 32 rows and take their transform together. Grid (N / 128, rows / 32) x 128.
+kernel void t_pass_half(const device float4 *xp [[buffer(0)]], const device uint *trel [[buffer(1)]], constant TP& P [[buffer(2)]],
+                        device half *out [[buffer(3)]], const device half *svh [[buffer(4)]], const device half4 *by [[buffer(5)]],
+                        uint3 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup half rows[32][128];
+  if (P.rows - tg.y * 32u > 16u) pass_rows_of<2>(xp, by, trel, P, rows, tg, sg, lane); else pass_rows_of<1>(xp, by, trel, P, rows, tg, sg, lane);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint c0 = tg.x * 128u;
+  EACH(n, 8u) {
+    const uint r = 4u * n + sg, row = tg.y * 32u + r;
+    const float4 v = h128(float4(rows[r][lane], rows[r][lane + 32u], rows[r][lane + 64u], rows[r][lane + 96u]), lane) *
+                     (PSC * CODE_SCALE / PAIR_UNIT);
+    EACH(a, 4u) out[size_t(row) * P.N + c0 + lane + 32u * a] = half(v[a] * float(svh[c0 + lane + 32u * a]));
+  }
+}
 
 // Work one head and a complete 128-element output block per group.
 // No change to packed storage. No reconstruction into dense BF16 weights.
@@ -948,10 +1027,12 @@ kernel void kvb_product(const device uint *tiles [[buffer(0)]],const device half
 #define HY4CD_KVB(R,K,N) template [[host_name(N)]] kernel void kvb_product<R,K>(const device uint*,const device half*,const device half*,const device float*,const device float*,device float*,constant uint&,uint3,uint,uint);
 HY4CD_KVB(1,true,"t_kvb_key_1")
 HY4CD_KVB(2,true,"t_kvb_key_2")
+HY4CD_KVB(3,true,"t_kvb_key_3")
 HY4CD_KVB(4,true,"t_kvb_key_4")
 HY4CD_KVB(8,true,"t_kvb_key_8")
 HY4CD_KVB(1,false,"t_kvb_value_1")
 HY4CD_KVB(2,false,"t_kvb_value_2")
+HY4CD_KVB(3,false,"t_kvb_value_3")
 HY4CD_KVB(4,false,"t_kvb_value_4")
 HY4CD_KVB(8,false,"t_kvb_value_8")
 HY4CD_KVB(5,true,"t_kvb_key_5")
@@ -1322,10 +1403,11 @@ kernel void draft_gather(const device uchar* x [[buffer(0)]],const device uint* 
 }
 
 // The two 128-point sign transforms of one kv_b panel, with the same
-// rounded input scales, 8-wide accumulation order and BF16 store as prefill.
-kernel void t_kvb_unpack(const device uint *tiles [[buffer(0)]],
+// rounded input scales and 8-wide accumulation order as prefill, stored as BF16 or half.
+template <typename T>
+kernel void t_kvb_plain(const device uint *tiles [[buffer(0)]],
                          const device half *su [[buffer(1)]], const device half *sv [[buffer(2)]],
-                         device bfloat *dst [[buffer(3)]], constant uint &n [[buffer(4)]],
+                         device T *dst [[buffer(3)]], constant uint &n [[buffer(4)]],
                          uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                          uint lane [[thread_index_in_simdgroup]]) {
     const uint fm=((lane>>2)&4)+((lane>>1)&3), fn=((lane>>2)&2)*2+(lane&1)*2;
@@ -1375,6 +1457,8 @@ kernel void t_kvb_unpack(const device uint *tiles [[buffer(0)]],
         uint out=c+lane+i*32;
         float2 t;
         for(uint j=0;j<2;++j) t[j]=result[j][i];
-        *(device bfloat2 *)(dst+out*512+r+sg*2)=bfloat2(t*float(sv[out]));
+        *(device vec<T,2> *)(dst+out*512+r+sg*2)=vec<T,2>(t*float(sv[out]));
     }
 }
+template [[host_name("t_kvb_unpack")]] kernel void t_kvb_plain<bfloat>(const device uint *, const device half *, const device half *, device bfloat *, constant uint &, uint2, uint, uint);
+template [[host_name("t_kvb_panel")]] kernel void t_kvb_plain<half>(const device uint *, const device half *, const device half *, device half *, constant uint &, uint2, uint, uint);

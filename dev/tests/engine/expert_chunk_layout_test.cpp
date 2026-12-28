@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): dev/tests/engine/expert_chunk_layout_test.cpp at upstream commit d40c250f. Added Hy4 growth split checks.
+// Derived from Splash (Apache-2.0): dev/tests/engine/expert_chunk_layout_test.cpp at upstream commit d40c250f. Added the checks of the Hy4 store's memory plan.
 // How an expert store's size lays its slots out in chunks (model::
 // streamedExpertChunkLayout and wholeExpertChunkLayout), at two layouts: one
 // whose planes each fill whole regions, and one whose slots fill them only
@@ -18,10 +18,12 @@
 // most that many is not. A size of one block is its floor chunk alone,
 // refused when the largest buffer does not hold it.
 #include "TestChecks.hpp"
-#include "cache/ExpertCache.hpp"
+#include "cache/SizePools.hpp"
 #include "model/ExpertChunkLayout.hpp"
+#include "store/ExpertStore.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <iostream>
 #include <stdexcept>
@@ -309,35 +311,86 @@ void oneBlockSizes() {
     }
 }
 
-void partiallyFundedGrowth() {
-  using Cache = ::hy4::ExpertCache;
-  const std::array<Cache::Id, 4> sizes{64, 128, 64, 128};
-  const std::array<Cache::Bytes, 3> chunks{256, 256, 128};
+// The memory plan's chunks take the place of those not taken yet. Its floor is not given back and comes back with a reset,
+// in our cache and in Splash's.
+template <class Cache>
+void plannedGrowth(const std::string &name) {
+  const std::array<uint32_t, 4> sizes{64, 128, 64, 128};
+  const std::array<uint64_t, 3> chunks{512, 512, 64};
   Cache cache(sizes, 2, chunks);
-  cache.beginStep(true, 1);
-  cache.beginLayer(0, std::array<Cache::Id, 1>{0}, std::array<Cache::Id, 2>{1, 0});
-  const auto held = cache.admit([](auto, auto) {}).front().slot;
-  require(held != Cache::none, "could not place floor record");
-  const auto offset = cache.address(held).offset;
-  const std::array<Cache::Bytes, 3> split{64, 128, 64};
-  cache.splitGrowth(split);
-  for (const auto bytes : split)
-    require(cache.nextGrowth() == bytes && cache.grow(), "wrong split growth");
-  require(cache.stats().capacity == 512 && cache.nextGrowth() == 128, "lost tail after split");
   const auto evict = [](auto, auto) {};
-  require(cache.shrink(evict) == 64 && cache.shrink(evict) == 128 && cache.shrink(evict) == 64,
-          "wrong split shrink");
-  require(cache.lookup(0, 0) == held && cache.address(held).offset == offset, "floor record moved");
+  const auto hold = [&] {
+    cache.beginStep(true, 1);
+    cache.beginLayer(0, std::array<uint32_t, 1>{0}, std::array<uint32_t, 2>{1, 0});
+    const auto slot = cache.admit(evict).front().slot;
+    require(slot != Cache::none, name + ": could not place an expert in the floor");
+    return slot;
+  };
+  const auto held = hold();
+  const auto at = cache.address(held);
+  const std::array<uint64_t, 4> growth{256, 64, 128, 64};
+  rejects([&] { cache.plan(growth, 0); }, "invalid expert growth", name + ": took no floor");
+  rejects([&] { cache.plan(growth, 6); }, "invalid expert growth", name + ": took a floor of more chunks than it has");
+  cache.plan(growth, 2);
+  for (const auto bytes : growth) require(cache.nextGrowth() == bytes && cache.grow(), name + ": wrong planned growth");
+  require(!cache.nextGrowth() && cache.stats().capacity == 1024, name + ": kept a chunk of the first plan");
+  require(cache.shrink(evict) == 64 && cache.shrink(evict) == 128 && cache.shrink(evict) == 64 &&
+              !cache.nextRelease() && !cache.shrink(evict) && cache.stats().capacity == 768,
+          name + ": did not shrink to its floor");
+  require(cache.lookup(0, 0) == held && cache.address(held).chunk == at.chunk && cache.address(held).offset == at.offset,
+          name + ": an expert in the floor moved");
   cache.reset();
+  require(cache.liveChunks() == 2 && cache.stats().capacity == 768 && cache.nextGrowth() == 64 &&
+              cache.lookup(0, 0) == Cache::none,
+          name + ": a reset did not take the floor again");
+  hold();
   while (cache.grow()) {}
-  require(cache.stats().capacity == 640, "split changed total capacity");
+  require(cache.stats().capacity == 1024, name + ": a reset changed the plan");
+}
+
+// The store's chunks for a cap and a floor: none larger than the first below the floor or than Splash's elastic chunk above
+// it, none too small for an expert, and no more bytes than asked for.
+void storePlanBounds() {
+  constexpr uint64_t page = 16384;
+  splash::prefetch::StorePlan plan;
+  plan.largest = 4'005'888;
+  plan.leastBytes = 1'341'423'616;
+  plan.allBytes = 35'171'434'496;
+  const auto bound = [&](uint64_t cap, uint64_t floor, const std::string &what) {
+    plan.bound(cap, floor);
+    uint64_t bytes = 0, kept = 0;
+    for (size_t i = 0; i < plan.chunks.size(); ++i) {
+      const uint64_t most = i < plan.floorChunks ? plan.leastBytes : kExpertElasticChunkBytes;
+      require(plan.chunks[i] >= plan.largest && plan.chunks[i] <= most && !(plan.chunks[i] % page), what + ": a chunk's size");
+      bytes += plan.chunks[i];
+      if (i < plan.floorChunks) kept += plan.chunks[i];
+    }
+    require(plan.chunks.front() == plan.leastBytes && bytes == plan.capBytes && kept == plan.floorBytes &&
+                plan.floorBytes <= plan.capBytes,
+            what + ": the chunks are not the plan's");
+  };
+  const auto near = [&](uint64_t bytes, uint64_t asked) { return bytes <= asked && asked - bytes < plan.largest + page; };
+  for (const uint64_t cap : {uint64_t{14'549'000'000}, uint64_t{27'433'912'345}, uint64_t{33'285'800'000}}) {
+    const std::string what = "a cap of " + std::to_string(cap);
+    bound(cap, uint64_t(kExpertFloorShare * double(cap)), what);
+    require(near(plan.capBytes, cap) && near(plan.floorBytes, uint64_t(kExpertFloorShare * double(cap))),
+            what + ": not the bytes asked for");
+  }
+  bound(plan.allBytes, plan.allBytes, "every expert");
+  require(plan.floorChunks == plan.chunks.size() && near(plan.capBytes, plan.allBytes), "every expert: something can leave");
+  bound(1, 1, "nothing");
+  require(plan.chunks.size() == 1 && plan.floorChunks == 1, "nothing: not the smallest store");
+  bound(UINT64_MAX, 0, "all but no floor");
+  require(plan.floorChunks == 1 && near(plan.capBytes, plan.allBytes), "all but no floor: not every expert above one layer");
 }
 
 } // namespace
 
 int main() {
   try {
-    partiallyFundedGrowth();
+    plannedGrowth<::hy4::ExpertCache>("cost");
+    plannedGrowth<::hy4::SizePools>("splash");
+    storePlanBounds();
     floorShareAndElasticChunks();
     elasticChunkBytes();
     floorMinimum();

@@ -727,7 +727,8 @@ static_assert(ExecutionLimits::draftQueryRows <= ExecutionLimits::targetVerifyRo
 // passes left than layers left of the target's `layers`, at most
 // commandRows rows, at most lanesPastChunk lanes whose rows run past a chunk
 // as the lanes fill the chunks in order, and at most indexPageLanes lanes
-// whose history holds Index pages. Any lane of a decode may hold Index
+// whose history holds Index pages, several lanes at most joinedRows rows,
+// and more rows than a chunk's at most groupLayers layers a pass. Any lane of a decode may hold Index
 // pages: each reads its spilled K/V through the hot block cache.
 // CommandLimits::attentionPairs and minimumUnitRows bound planning and are
 // not checked here. Neither the runtime nor the engine tests' model runs a
@@ -752,6 +753,11 @@ commandViolation(const CommandLimits &limits, const BatchPlan &plan,
   }
   if (rows > limits.commandRows)
     return "a prefill command's rows exceed its chunks";
+  if (items.size() > 1 && rows > limits.joinedRows)
+    return "several lanes' rows exceed those of a command they share";
+  const LayerRange pass = passLayers(plan.layer, plan.passes - plan.pass, limits.layers);
+  if (limits.groupLayers && rows > chunk && pass.end - pass.first > limits.groupLayers)
+    return "a pass of several prefill chunks runs more layers than hold their weights in memory";
   if (pastChunk > limits.lanesPastChunk)
     return "several lanes' rows run past a prefill chunk";
   if (indexed > limits.indexPageLanes)

@@ -33,8 +33,11 @@ public:
     // sizes[block*width+expert] = complete file record bytes, 0 if masked.
     // chunks lists the floor buffers first, followed by the elastic buffers.
     // Construct at the floor. grow() only after the corresponding allocation.
-    ExpertCache(std::span<const Id> sizes, Id width, std::span<const Bytes> chunks, Id floor = 1)
-        : width_(width), count_(sizes.size()), floor_(floor), chunks_(chunks.begin(),chunks.end()) {
+    // arc: a test switch (HY4_EXPERT_CACHE=arc). The order experts leave in is then ARC's, in bytes instead of slots, as
+    // model::SlotRecycler has it for slots of one size. The expert ARC names leaves with as few bytes of neighbours as
+    // the new one needs.
+    ExpertCache(std::span<const Id> sizes, Id width, std::span<const Bytes> chunks, Id floor = 1, bool arc = false)
+        : width_(width), count_(sizes.size()), floor_(floor), arc_(arc), chunks_(chunks.begin(),chunks.end()) {
         if (!width || sizes.empty() || sizes.size()%width || !floor || floor > chunks.size() ||
             sizes.size()+chunks.size() >= none)
             throw std::invalid_argument("invalid expert cache geometry");
@@ -77,6 +80,7 @@ public:
         layerStart_.push_back(heaps_.size());
         heads_.resize(heaps_.size());
         phase_.resize(2*layers_);
+        nearness_.resize(layers_);
         for (Id d=0; d<layers_; ++d)
             phase_[d] = phase_[d+layers_] = 1./(1.+.45*d/std::max(1u,layers_-1));
         for (Id a=0; a<fade_.size(); ++a) fade_[a] = std::exp2(-double(a)/256);
@@ -98,33 +102,40 @@ public:
             k.pin = 0;
             k.reading = false;
             k.bin = k.index = none;
+            k.list = k.was = Out;
+            k.scanned = false;
         }
+        lists_ = {};
+        target_ = 0;
+        noTurns();
         for (auto &h : heaps_) h.ids.clear();
         std::fill(heads_.begin(),heads_.end(),infinity);
         std::fill(masks_.begin(),masks_.end(),0);
         std::fill(bins_.begin(),bins_.end(),none);
         while (live_ < floor_) grow();
+        usePrior();
     }
 
+    // How often each expert was picked in other text, a share of its layer's picks: it counts as one token of the replies,
+    // so that it orders the experts nobody picked yet, and fades behind the first real ones. Before the first load.
+    void prior(std::span<const double> shares) {
+        if (shares.size() != count_ || started_) throw std::logic_error("invalid expert prior");
+        prior_.assign(shares.begin(),shares.end());
+        usePrior();
+    }
     [[nodiscard]] Stats stats() const { return stats_; }
     [[nodiscard]] Id liveChunks() const { return live_; }
     [[nodiscard]] Bytes nextGrowth() const { return live_ < chunks_.size() ? chunks_[live_] : 0; }
-    // Startup only, after initial growth and before serving. Split the
-    // first unallocated buffer. Its sentinel and all those after it are
-    // inactive. Existing slot, heap and free-list links are indices.
-    void splitGrowth(std::span<const Bytes> parts) {
-        if (active_ || !nextGrowth() || parts.empty() || parts.size()>=none-keys_.size())
-            throw std::logic_error("invalid expert growth split");
-        auto left=nextGrowth();
-        for (auto bytes:parts) {
-            if (!bytes || bytes>left) throw std::invalid_argument("invalid expert growth part");
-            left-=bytes;
-        }
-        if (left) throw std::invalid_argument("incomplete expert growth split");
-        chunks_.reserve(chunks_.size()+parts.size()-1);
-        keys_.resize(keys_.size()+parts.size()-1);
-        chunks_[live_]=parts.front();
-        chunks_.insert(chunks_.begin()+live_+1,parts.begin()+1,parts.end());
+    // Startup only, before serving: `growth` takes the place of the chunks not taken yet, and the first `floor` chunks are
+    // the floor, which shrink() leaves and reset() takes again. The sentinels of chunks not taken are inactive.
+    void plan(std::span<const Bytes> growth, Id floor) {
+        if (active_ || !floor || floor > live_+growth.size() || growth.size() >= none-count_-live_)
+            throw std::logic_error("invalid expert growth");
+        for (auto n : growth) if (!n) throw std::invalid_argument("empty buffer");
+        chunks_.resize(live_);
+        chunks_.insert(chunks_.end(),growth.begin(),growth.end());
+        keys_.resize(count_+chunks_.size());
+        floor_ = floor;
     }
     [[nodiscard]] Bytes nextRelease() const { return live_ > floor_ ? chunks_[live_-1] : 0; }
     [[nodiscard]] Id lookup(Id block, Id expert) const {
@@ -171,6 +182,24 @@ public:
         for (Id kind=0; kind<2; ++kind) rates_[kind] = tokens_[kind] > 0 ? passRows_/tokens_[kind] : 0.;
     }
 
+    // Layers in turn: a long prompt comes back to a layer only after all the others, and then needs nearly every expert of it. So what an expert is worth
+    // counts the more the sooner its layer's turn comes, until noTurns().
+    // [from, end): the layers whose turn it is, for blocks of rows that go through them one after the other: their experts stay. [end, until): those that
+    // come next, read ahead: theirs leave only if nothing else can. stop: where the turns end. All may run past the last layer into the next round.
+    void turn(Id from, Id end, Id until, Id stop) {
+        if (end < from || until < end || stop < until || stop > from+layers_) throw std::invalid_argument("invalid turn");
+        inTurns_ = true;
+        from_ = from; now_ = end-from; soon_ = until-from;
+        for (Id b=0; b<layers_; ++b) nearness_[b] = turnsAway(b) < stop-from ? double(layers_)/std::max(1u,turnsAway(b)) : 1.;
+    }
+    void noTurns() { inTurns_ = false; }
+    // The picks to expect of an expert, whether it is here or not.
+    [[nodiscard]] double worth(Id b, Id e) {
+        const Id i = key(b,e);
+        score(i);
+        return keys_[i].bytes ? keys_[i].loss/keys_[i].bytes : 0.;
+    }
+
     // Pin the entire deduplicated load before making any new reservation.
     // As in ExpertStore::route, filter masked/shared IDs at the caller.
     // picks: how many tokens routed to each expert of the block.
@@ -194,6 +223,7 @@ public:
         for (auto &entry : pins_) {
             auto &k = keys_[block*width_+entry.expert];
             auto &h = k.history;
+            if (arc_ && entry.hit) touch(block*width_+entry.expert);
             h.picks[decode_] += picks[entry.expert];
             if (!scan_) {
                 Bytes age = tick_-h.last;
@@ -223,7 +253,10 @@ public:
             auto &entry = pins_[ix];
             Id i = base+entry.expert;
             auto &k = keys_[i];
-            if (!place(i,evict)) continue;
+            const List was = k.list;
+            if (arc_) forget(i,was);
+            if (!place(i,evict,was)) continue;
+            if (arc_) enter(i,was);
             entry.slot = i;
             stats_.used += k.len;
             stats_.padding += k.len-k.bytes;
@@ -285,6 +318,18 @@ public:
             return placed;
         });
     }
+    // The same in the place of experts that are worth less together.
+    template<class Evict> [[nodiscard]] Id placeBetter(Id b, Id e, Evict &&evict) {
+        return placeRead(b,e,[&](Id i) {
+            score(i);
+            avoid_ = b;
+            most_ = keys_[i].loss;
+            const bool placed = place(i,evict);
+            most_ = infinity;
+            avoid_ = none;
+            return placed;
+        });
+    }
     // The same in free space alone.
     [[nodiscard]] Id placeFree(Id b, Id e) {
         return placeRead(b,e,[&](Id i) {
@@ -303,11 +348,28 @@ public:
     }
 
 private:
+    void usePrior() {
+        if (prior_.empty()) return;
+        tokens_[1] = 1;
+        rates_[1] = passRows_;
+        for (Id i=0; i<count_; ++i) keys_[i].history.picks[1] = 16*prior_[i];
+    }
     template<class Place> Id placeRead(Id b, Id e, Place &&placed) {
         if (active_) return none;
         const Id i = key(b,e);
         auto &k = keys_[i];
-        if (!k.bytes || k.pos.chunk != none || !placed(i)) return none;
+        if (!k.bytes || k.pos.chunk != none) return none;
+        const List was = k.list;
+        if (arc_) unlink(i);
+        if (!placed(i)) {
+            if (arc_ && was != Out) append(i,was);
+            return none;
+        }
+        if (arc_) {
+            prepend(i,Recent);
+            k.scanned = true;
+            k.was = was == Out ? Recent : was; // its first use counts as a claim (touch)
+        }
         k.reading = true;
         k.history.counted = false;
         k.history.when = serial_;
@@ -333,6 +395,8 @@ private:
         Bytes last = 0, when = 0;
         bool counted = false;
     };
+    using List = uint8_t;
+    static constexpr List Out = 0, Recent = 1, Frequent = 2, GoneRecent = 3, GoneFrequent = 4;
     struct Key {
         History history;
         Address pos;
@@ -341,12 +405,22 @@ private:
         Id bytes = 0, len = 0, kind = 0, heap = 0, index = none;
         Id prev = none, next = none, gapPrev = none, gapNext = none, bin = none;
         bool reading = false; // read ahead, its read not known to have ended
+        // ARC: the list it is in, whether a scan or a read ahead brought it, and for one read ahead and not used yet,
+        // the list it came from (Recent: none).
+        uint8_t list = Out, was = Out;
+        bool scanned = false;
+        Id older = none, newer = none;
     };
+    struct Order { Id head = none, tail = none; Bytes bytes = 0; };
     struct Heap { std::vector<Id> ids; };
     Id width_, count_, floor_, layers_, live_ = 0, layer_ = 0, min_;
     bool started_ = false, active_ = false, scan_ = false, decode_ = false;
-    // While placeAhead places: the block whose residents stay.
+    bool arc_ = false, ghosts_ = false;
+    std::array<Order,5> lists_{};
+    Bytes target_ = 0; // ARC: the bytes of experts used once
+    // While placeAhead places: the block whose residents stay. While placeBetter does: what those that leave may be worth.
     Id avoid_ = none;
+    double most_ = infinity;
     Bytes tick_ = 0, serial_ = 0;
     std::array<double,2> tokens_{}, rates_{}; // whose picks are counted; a pick's share of the next pass
     double passRows_ = 1; // of a decode pass, a running mean
@@ -356,7 +430,9 @@ private:
     std::vector<Key> keys_;
     std::vector<Heap> heaps_;
     std::vector<Placement> pins_;
-    std::vector<double> heads_, phase_;
+    std::vector<double> heads_, phase_, prior_, nearness_;
+    bool inTurns_ = false;
+    Id from_ = 0, now_ = 0, soon_ = 0; // the turn: its first layer, and how many layers from there on stay, or leave last
     std::array<double,4096> fade_;
 
     Id round(Id n) const {
@@ -379,7 +455,10 @@ private:
         s += h.picks[0]*rates_[0]+h.picks[1]*rates_[1];
         k.loss = s*k.bytes;
     }
-    double cost(Id i) const { return keys_[i].loss * phase_[i/width_+layers_-1-layer_]; }
+    double cost(Id i) const { return arc_ ? keys_[i].len : costIn(i/width_,keys_[i].loss); }
+    double costIn(Id b, double loss) const { return loss*(inTurns_ ? nearness_[b] : phase_[b+layers_-1-layer_]); }
+    // How many layers' turns come before that of block b.
+    Id turnsAway(Id b) const { return (b+layers_-from_%layers_)%layers_; }
     bool less(Id i, Id j) const {
         auto &a = keys_[i], &b = keys_[j];
         if (a.loss != b.loss) return a.loss < b.loss;
@@ -469,8 +548,96 @@ private:
         while (!bits && ++word < masks_.size()) bits = masks_[word];
         return bits ? bins_[word*64+std::countr_zero(bits)] : none;
     }
+    void unlink(Id i) {
+        auto &k = keys_[i];
+        if (k.list == Out) return;
+        auto &o = lists_[k.list];
+        (k.older == none ? o.head : keys_[k.older].newer) = k.newer;
+        (k.newer == none ? o.tail : keys_[k.newer].older) = k.older;
+        o.bytes -= k.len;
+        k.list = Out;
+        k.older = k.newer = none;
+    }
+    void append(Id i, List list) {
+        auto &k = keys_[i];
+        auto &o = lists_[list];
+        k.list = list; k.older = o.tail; k.newer = none;
+        (o.tail == none ? o.head : keys_[o.tail].newer) = i;
+        o.tail = i;
+        o.bytes += k.len;
+    }
+    void prepend(Id i, List list) {
+        auto &k = keys_[i];
+        auto &o = lists_[list];
+        k.list = list; k.newer = o.head; k.older = none;
+        (o.head == none ? o.tail : keys_[o.head].older) = i;
+        o.head = i;
+        o.bytes += k.len;
+    }
+    // A claimed expert stops being a ghost before anything leaves for it. One that left lately moves the target.
+    void forget(Id i, List was) {
+        if (!scan_ && (was == GoneRecent || was == GoneFrequent)) {
+            const Bytes n = keys_[i].len, mine = lists_[was].bytes;
+            const Bytes other = lists_[was == GoneRecent ? GoneFrequent : GoneRecent].bytes;
+            const Bytes step = n*std::max<Bytes>(1,other/mine);
+            target_ = was == GoneRecent ? std::min(stats_.capacity,target_+step) : target_ > step ? target_-step : 0;
+        }
+        unlink(i);
+    }
+    void enter(Id i, List was) {
+        auto &k = keys_[i];
+        k.scanned = scan_;
+        k.was = Out;
+        if (scan_) prepend(i,Recent);
+        else append(i,was == GoneRecent || was == GoneFrequent ? Frequent : Recent);
+        trim();
+    }
+    void touch(Id i) {
+        auto &k = keys_[i];
+        const List was = std::exchange(k.was,Out);
+        if (scan_) return;
+        if (was != Out) { // read ahead: this is its claim
+            unlink(i);
+            k.list = Out;
+            if (was != Recent) {
+                append(i,was);
+                forget(i,was);
+            }
+            enter(i,was);
+            return;
+        }
+        unlink(i);
+        k.scanned = false;
+        append(i,Frequent);
+    }
+    // Before an expert that is no ghost replaces another: the oldest ghosts go where T1 with its ghosts, or all lists,
+    // reach their bound. True: T1 alone fills the cache, and its oldest goes without a ghost.
+    bool room(Id n) {
+        auto &gone = lists_[GoneRecent], &old = lists_[GoneFrequent];
+        const auto recent = [&] { return lists_[Recent].bytes+gone.bytes; };
+        if (recent()+n > stats_.capacity) {
+            if (lists_[Recent].bytes+n > stats_.capacity || gone.head == none) return true;
+            while (gone.head != none && recent()+n > stats_.capacity) unlink(gone.head);
+        } else while (old.head != none && recent()+lists_[Frequent].bytes+old.bytes+n > 2*stats_.capacity) unlink(old.head);
+        return false;
+    }
+    // At most as many bytes of ghosts as of slots, and of T1 with its ghosts.
+    void trim() {
+        while (lists_[GoneRecent].head != none && lists_[Recent].bytes+lists_[GoneRecent].bytes > stats_.capacity)
+            unlink(lists_[GoneRecent].head);
+        while (lists_[GoneRecent].bytes+lists_[GoneFrequent].bytes > stats_.capacity)
+            unlink(lists_[lists_[GoneFrequent].head != none ? GoneFrequent : GoneRecent].head);
+    }
     template<class Evict> void remove(Id i, Evict &evict) {
         auto &k = keys_[i];
+        if (arc_) {
+            const List ghost = k.list == Recent ? GoneRecent : GoneFrequent;
+            const bool keep = ghosts_ && !k.scanned && k.was == Out;
+            unlink(i);
+            if (keep) append(i,ghost);
+            k.scanned = false;
+            k.was = Out;
+        }
         evict(i/width_,i%width_);
         eraseHeap(i);
         dropGap(k.prev);
@@ -486,20 +653,24 @@ private:
     }
 
     struct Group { Id before = none, after = none; double cost = infinity; };
-    bool pinned(Id i) const {
-        return i >= count_ || keys_[i].pin == serial_ || keys_[i].reading ||
-               (avoid_ != none && (i/width_ == avoid_ || i/width_ == layer_));
+    // turns: of how many layers from the turn's first one on the experts stay.
+    bool pinned(Id i, Id turns) const {
+        if (i >= count_ || keys_[i].pin == serial_ || keys_[i].reading) return true;
+        const Id b = i/width_;
+        return (avoid_ != none && (b == avoid_ || b == layer_)) || (inTurns_ && turnsAway(b) < turns);
     }
+    bool pinned(Id i) const { return pinned(i,soon_); }
     // For each possible left edge through this anchor take just enough
     // neighbours on the right. Never move a record or cross a pin/buffer.
-    void consider(Id i, Id n, Group &best) const {
-        if (pinned(i)) return;
+    void consider(Id i, Id n, Group &best) const { consider(i,n,best,soon_); }
+    void consider(Id i, Id n, Group &best, Id turns) const {
+        if (pinned(i,turns)) return;
         double partial = cost(i);
         Id left = keys_[i].prev, right = keys_[i].next;
         while (partial < best.cost) {
             Id stop = right;
             double c = partial;
-            while (start(stop)-end(left) < n && !pinned(stop) && c < best.cost) {
+            while (start(stop)-end(left) < n && !pinned(stop,turns) && c < best.cost) {
                 c += cost(stop);
                 stop = keys_[stop].next;
             }
@@ -509,33 +680,54 @@ private:
                 if (tail < Bytes(min_)*tailScale) c *= 1.+double(tail)/min_;
                 if (c < best.cost) best = {left,stop,c};
             }
-            if (start(right)-end(left) >= n || pinned(left)) break;
+            if (start(right)-end(left) >= n || pinned(left,turns)) break;
             partial += cost(left);
             left = keys_[left].prev;
         }
     }
-    Group group(Id n) const {
+    // ARC's REPLACE: the expert used longest ago of the list over its target, and the window around it that frees n bytes
+    // for the fewest bytes. An expert between two of the layer's own may have no such window: the next one is asked.
+    Group replaced(Id n, bool frequentGhost, bool full) const {
+        const Bytes recent = lists_[Recent].bytes;
+        const bool first = full || (recent && (recent > target_ || (frequentGhost && recent == target_)));
         Group best;
+        for (const List list : {first ? Recent : Frequent, first ? Frequent : Recent})
+            for (Id i = lists_[list].head; i != none; i = keys_[i].newer) {
+                if (!pinned(i)) consider(i,n,best);
+                if (best.before != none) return best;
+            }
+        return best;
+    }
+    Group group(Id n) const {
+        Group best{.cost = most_};
         for (Id d=0; d<layers_ && best.cost>0; ++d) {
             Id layer = (layer_+1+d)%layers_;
             for (Id b=layerStart_[layer]; b<layerStart_[layer+1]; ++b)
-                if (heads_[b]*phase_[d] < best.cost) consider(heaps_[b].ids.front(),n,best);
+                if (heads_[b] < infinity && costIn(layer,heads_[b]) < best.cost) consider(heaps_[b].ids.front(),n,best);
         }
+        if (most_ < infinity) return best;
         // A heap head can be trapped between pins. Exhaustive fallback
         // before declaring failure, only if every shortlisted anchor failed.
-        if (best.before == none)
-            for (const auto &h : heaps_)
-                for (Id i : h.ids) consider(i,n,best);
+        // A load, unlike a read ahead, may then take the place of what comes next, and at last of any other expert.
+        for (const Id turns : {soon_,now_,Id{0}})
+            if (best.before == none && (avoid_ == none || turns == soon_))
+                for (const auto &h : heaps_)
+                    for (Id i : h.ids) consider(i,n,best,turns);
         return best;
     }
-    template<class Evict> bool place(Id i, Evict &evict) {
+    // was: ARC, the list the expert came from.
+    template<class Evict> bool place(Id i, Evict &evict, List was = Out) {
         auto &k = keys_[i];
         Id prev = fit(k.kind);
+        bool full = false;
+        if (arc_ && prev == none && (scan_ || avoid_ != none || (was != GoneRecent && was != GoneFrequent))) full = room(k.len);
         while (prev == none) {
-            auto g = group(k.len);
+            auto g = arc_ ? replaced(k.len,was == GoneFrequent && !scan_,full) : group(k.len);
             if (g.before == none) return false;
             prev = g.before;
+            ghosts_ = !full;
             while (keys_[prev].next != g.after) remove(keys_[prev].next,evict);
+            ghosts_ = false;
         }
         auto &left = keys_[prev];
         dropGap(prev);

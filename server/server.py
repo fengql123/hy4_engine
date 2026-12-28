@@ -104,6 +104,7 @@ TCP_KEEPALIVE_OPTIONS = (
     (socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3),
 )
 ROOT = Path(__file__).parents[1]
+EXPERT_USAGE = Path(__file__).with_name("expert_usage.txt")
 
 
 def _content_length(value):
@@ -1259,6 +1260,8 @@ def _start_failed(error):
 
 def main():
     args = parse_args()
+    # The engine fills its idle expert cache with the most used experts first.
+    os.environ.setdefault("HY4_EXPERT_USAGE", str(EXPERT_USAGE))
     server = None
     runtime = None
     backend = None

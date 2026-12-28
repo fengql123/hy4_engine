@@ -341,13 +341,20 @@ struct Gate {
         // Token IDs are the basis in output space. Two input blocks exercise the
         // feedback embedding (a single group signals the last proposal step).
         constexpr U k=256,n=128;
-        auto w=buffer(k/16*(n/16)*2*t.a.n),su=ones(k),sv=ones(n),ids=buffer(16*4);
-        auto plain=buffer(16*k*4),feedback=buffer(16*k*4);
+        // A pass's embeddings: a token with the end of its rows in the list of rows. Token j is in the rows j and 31-j.
+        auto w=buffer(k/16*(n/16)*2*t.a.n),su=ones(k),sv=ones(n),ids=buffer(16*8),rows=buffer(32*4);
+        auto plain=buffer(32*k*4),half=buffer(32*k*2),feedback=buffer(16*k*4);
         t.inject(w);
         CommandGraph g;
-        for (U j=0;j<16;++j) ptr<U>(ids)[j]=j;
-        g.add("hy4_embed",{ids,w,su,sv,plain},std::array<U,6>{k,n,t.a.n,t.a.mult,t.a.mask,1},
-              {k/128,16,1},{128,1,1});
+        for (U j=0;j<16;++j) {
+            ptr<U>(ids)[2*j]=j; ptr<U>(ids)[2*j+1]=2*j+2;
+            ptr<U>(rows)[2*j]=j; ptr<U>(rows)[2*j+1]=31-j;
+        }
+        for (bool halves:{false,true}) {
+            g.add(halves?"trunk/t_embed_half":"trunk/t_embed",{w,su,sv,ids,rows,halves?half:plain},
+                  std::array<U,4>{k,n,1,0},{1,16,1},{256,1,1});
+            g.specialize(t.a.constants());
+        }
         std::vector<B> proposals;
         for (U first:{0u,8u}) {
             auto winners=buffer(8*8),tokens=buffer(8*2*8);
@@ -363,7 +370,10 @@ struct Gate {
                 float a=0;
                 for (U o=0;o<16;++o) for (U l=0;l<16;++l)
                     a+=sign(l,i)*sign(o,j)*t.q[l][o]*4096;
-                label="hy4_embed"; check(ptr<float>(plain)[k*j+i],a/128,i,j);
+                for (U row:{j,31-j}) {
+                    label="t_embed"; check(ptr<float>(plain)[k*row+i],a/128,i,j);
+                    label="t_embed_half"; check(float(ptr<F>(half)[k*row+i]),float(F(a/128)),i,j);
+                }
                 label="draft_feedback"; check(ptr<float>(feedback)[k*j+i],a/128,i,j);
             }
         }
@@ -380,7 +390,7 @@ struct Gate {
             if (a.group=="kv_b" && kvDone.insert(id).second) {
                 Tile t(a);
                 for (bool key:{false,true}) {
-                    for (U r:{1,2,4,5,6,7,8}) kv(t,"",r,key);
+                    for (U r:{1,2,3,4,5,6,7,8}) kv(t,"",r,key);
                     for (U r:{24,32}) kv(t,"mma_",r,key);
                     for (U r:{8,16}) kv(t,"mmd_",r,key);
                 }

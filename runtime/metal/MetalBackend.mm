@@ -161,7 +161,7 @@ constexpr uint64_t kBytesArgumentLimit = 4096;
 constexpr auto kTicketWaitSlice = std::chrono::seconds(1);
 // The queue's outstanding command buffers; a command takes one, and one more
 // per buffer its event steps add (addedBuffers).
-constexpr NSUInteger kMaximumCommandBuffers = 1024;
+constexpr NSUInteger kMaximumCommandBuffers = 4096;
 // The most loads host_step_wait spins for through an awake step: 60-190 ms on
 // the M5 Max (0.23-0.71 us a load), longer than nearly every step's work.
 // The spin check bounds its spins by their release (hostStepCheckLoads).
@@ -2250,16 +2250,24 @@ struct MetalBackend::Impl {
                     NSUInteger offsets[kBufferArgumentEntries];
                     EncoderResidency encoderResidency(encoderStamps, tables);
                     if (encoder) encoderResidency.begin(encoder);
+                    // A part with dispatches that may overlap takes concurrent encoders, where every other dispatch
+                    // waits at a barrier; an encoder a part before it left open stays as it is.
+                    const bool overlaps = std::ranges::any_of(dispatches, [](const PreparedDispatch &item) {
+                        return item.source->beside;
+                    });
                     for (size_t index = 0; index < dispatches.size(); ++index) {
                         encodeSteps(index);
                         const PreparedDispatch &item = dispatches[index];
                         const ComputeDispatch &dispatch = *item.source;
                         if (!encoder) {
-                            encoder = [command computeCommandEncoder];
+                            encoder = [command computeCommandEncoderWithDispatchType:
+                                overlaps ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial];
                             if (!encoder) {
                                 failEncoding("unable to create Metal compute encoder");
                             }
                             encoderResidency.begin(encoder);
+                        } else if (encoder.dispatchType == MTLDispatchTypeConcurrent && !dispatch.beside) {
+                            [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                         }
                         [encoder setComputePipelineState:item.pipeline];
                         if (dispatch.threadgroupBytes)
@@ -2971,6 +2979,7 @@ void MetalBackend::installWeightPrograms(std::span<const ExpertProgram> layers) 
     auto policy=WeightPolicy::select(capabilities());
     impl_->addSource("trunk",weightSources::hy4cd_trunk,"trunk/");
     impl_->addSource("premix",weightSources::hy4cd_premix,"trunk/");
+    impl_->addSource("neural",weightSources::hy4cd_neural,"neural/");
     constexpr std::string_view marker="#define HY4CD_CASES(X)";
     for (const auto &layer:layers) {
         std::string source=policy.defines(layer.layer)+"#define HY4_EXPERT_HIDDEN "+

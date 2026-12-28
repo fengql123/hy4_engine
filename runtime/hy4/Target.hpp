@@ -28,6 +28,10 @@ struct Chunk {
     uint32_t rows{};
     bool decode{}, newPrompt{}, warmup{};
     uint64_t lineage{};
+    // Of a prompt: the store reads for the layers in turn (ExpertStore::Turn), and the prompt goes on after these rows.
+    bool turns{}, more{};
+    // Every expert is in memory until the command ends (ExpertStore::holdsAll): what only serves loading is left out.
+    bool resident{};
 };
 
 // A request in a drafter pass: its block (the anchor and the rows that make proposals) behind its committed tokens, the
@@ -41,11 +45,12 @@ struct DraftLane {
 };
 
 kv::Layout pagesFor(const format::Manifest &m);
-// Lossy, off by default: the expert-cache routing penalty (--expert-cache-bias, HY4_EXPERT_BIAS,
-// 0..2; 0 = exact routing, the unchanged path and the default; "on" / "1" / the flag with no value = 0.2). At decode widths (decode commands of at most
+// Lossy, 0.2 by default: the expert-cache routing penalty (--expert-cache-bias, HY4_EXPERT_BIAS,
+// 0..2; 0 = exact routing, the unchanged path; "on" / "1" / the flag with no value = 0.2). At decode widths (decode commands of at most
 // ExpertStore::cycleRows rows) the top-k of a routed layer is taken of sigmoid(logit) + bias - penalty for
-// every expert not resident in the expert store (address 0 at the layer's route); the mixing weights use
-// the unbiased sigmoid(logit). Prefill and the next-layer forecast keep exact routing.
+// every expert that is not in memory as the layer is routed (ExpertStore::away: one read ahead counts as here from
+// the end of its read on); the mixing weights use the unbiased sigmoid(logit). Prefill and the next-layer forecast,
+// which decides what is read ahead, keep exact routing.
 float expertBias();
 // Cumulative counts over every biased route since start: picks (rows x top_k), picks that differ from the
 // exact selection, token-layers (rows) and token-layers with at least one changed pick.
@@ -71,13 +76,26 @@ public:
                  const MetalBuffer &hidden,const MetalBuffer &logits,bool allRows,
                  uint32_t firstLayer=0,uint32_t endLayer=UINT32_MAX);
     // The same work in parts, for MetalBackend::submitCommandPartsAsync: each call adds the next part to an empty
-    // graph, false once none is left. The GPU starts on the first layers while the rest is still built. The chunk,
+    // graph, false once none is left. The GPU starts on the first layers while the rest is still built. The chunks,
     // the pages and the buffers stay until the last call.
-    std::function<bool(CommandGraph &)> parts(const Chunk &,const kv::PageStorage &,
+    // A prompt command may have several chunks, its blocks, each of which goes on where the one before it ends: every
+    // block goes through the layers of the pass before the next one does, so that they use the same experts. Hidden and
+    // logits are the last block's. A pass then has at most kGroupLayers layers.
+    std::function<bool(CommandGraph &)> parts(std::span<const Chunk> blocks,const kv::PageStorage &,
                  const MetalBuffer &hidden,const MetalBuffer &logits,bool allRows,
                  uint32_t firstLayer=0,uint32_t endLayer=UINT32_MAX);
+    static constexpr uint32_t kGroupBlocks=4,kGroupLayers=10;   // as many layers lie between those with token history, whose rows share their places
+    // Memory for prompt commands of up to so many blocks, one from the start on: before the first command.
+    void group(uint32_t blocks);
+    [[nodiscard]] uint32_t blocks() const noexcept;
+    [[nodiscard]] uint64_t groupBytes(uint32_t blocks) const;   // what group(blocks) takes
     // Waits until the store has taken up every forecast of a command that ended.
     void settle() const noexcept;
+    // Of a command that ended, once: whether the Neural Engine finished all that the command gave it. If not, its results are worthless, and
+    // the commands after it do without the Neural Engine until repeated() says that one of them has done its work again. After a third failure
+    // they do without for good.
+    [[nodiscard]] bool whole();
+    void repeated();
     // starts reading the TokenHistory rows of prompt positions
     // [first, first + count) of `tokens` for a later chunk (a hint).
     void prefetchHistory(std::span<const uint32_t> tokens,uint64_t first,uint32_t count) const;

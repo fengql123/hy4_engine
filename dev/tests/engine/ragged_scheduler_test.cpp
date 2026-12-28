@@ -616,23 +616,6 @@ void testPriorityPrecedesWorkKindAlternation() {
           "work-kind alternation overrode request priority");
 }
 
-// A repeated prompt's results are read back: its passes run nothing, and the prompts beside it need no decode
-// command between them. A pass that ran gives decode the next turn, timed or not.
-void testAPromptPassThatRanNothingIsNoTurn() {
-  DenseSim sim;
-  sim.decoder(1);
-  completeDecode(sim);
-  for (uint64_t id = 2; id < 5; ++id) {
-    sim.lane(id, 0, 100);
-    const BatchPlan plan = sim.plan();
-    require(plan.kind == WorkKind::Prefill && plan.items[0].requestId == id,
-            "a decode command ran between prompts that ran nothing");
-    completePrefill(sim, plan, {.ran = id == 4});
-  }
-  sim.lane(5, 0, 100);
-  require(sim.plan().kind == WorkKind::Decode, "a prompt pass that ran did not give decode its turn");
-}
-
 void testPrefillCommandContainsOnePriorityTier() {
   DenseSim sim;
   sim.lane(1, 0, 100, RequestPriority::Foreground);
@@ -1190,6 +1173,50 @@ void testALoneStreamedRequestRunsPassesWithinG() {
     require(shortest >= kGap / 2, at(profile) + ": the next turn ran in " + std::to_string(again.passes) +
                                       " passes, the shortest " + std::to_string(shortest) + " ms");
   }
+}
+
+// The passes of more rows than a chunk's keep to the layers whose weights stay
+// in memory for all the chunks, however short they are; a chunk's do not.
+void testAGroupsPassesHoldTheirLayersWeights() {
+  model::CommandLimits held = limits(4 * kChunk, 48);
+  held.groupLayers = 3;
+  Sim sim(test::kM6FlashNextQ2, held);
+  const auto mostLayers = [&](uint64_t id, uint32_t rows) {
+    sim.lane(id, 0, rows);
+    uint32_t most = 0;
+    for (BatchPlan plan = sim.plan();; plan = sim.passes->plan) {
+      require(plan.items[0].tokenCount == rows, "a prompt of a command's rows did not run in one command");
+      const model::LayerRange ran = model::passLayers(plan.layer, plan.passes - plan.pass, 48);
+      most = std::max(most, ran.end - ran.first);
+      sim.run(plan, 0.01);
+      if (!sim.passes)
+        break;
+    }
+    sim.scheduler.cancel(id);
+    sim.scheduler.remove(id);
+    return most;
+  };
+  // The first is measured by nothing.
+  static_cast<void>(mostLayers(1, 4 * kChunk));
+  require(mostLayers(2, 4 * kChunk) == 3, "a group's passes did not run the layers whose weights memory holds");
+  require(mostLayers(3, kChunk + 1) == 3, "two chunks' passes did not run the layers whose weights memory holds");
+  require(mostLayers(4, kChunk) == 48, "a chunk's passes were held to a group's layers");
+}
+
+// Several lanes share at most joinedRows rows, where one lane's may be more.
+void testJoinedLanesKeepToTheirRows() {
+  model::CommandLimits joined = limits(4 * kChunk, 48);
+  joined.joinedRows = kChunk;
+  const auto plan = [&](uint32_t a, uint32_t b) {
+    Sim sim(test::kM6FlashNextQ2, joined);
+    sim.lane(1, 0, a);
+    sim.lane(2, 0, b);
+    return sim.plan();
+  };
+  require(plan(1000, kChunk - 1000).width() == 2, "two lanes of a chunk's rows did not share a command");
+  require(plan(1000, kChunk - 999).width() == 1, "two lanes shared more rows than the model joins");
+  const BatchPlan alone = plan(3 * kChunk, 4 * kChunk);
+  require(alone.width() == 1 && rowsOf(alone) == 3 * kChunk, "a lone lane was held to the rows of lanes that join");
 }
 
 // The pair bound is a row rule: one attention layer's pairs stay within the
@@ -1965,7 +1992,6 @@ constexpr test::TestCase kTests[] = {
     {"testAUnitsWaitEndsWithItsReason", testAUnitsWaitEndsWithItsReason},
     {"testAUnitsWaitLastsOneUnitsTime", testAUnitsWaitLastsOneUnitsTime},
     {"testPriorityPrecedesWorkKindAlternation", testPriorityPrecedesWorkKindAlternation},
-    {"testAPromptPassThatRanNothingIsNoTurn", testAPromptPassThatRanNothingIsNoTurn},
     {"testPrefillCommandContainsOnePriorityTier", testPrefillCommandContainsOnePriorityTier},
     {"testHighestRunnablePriority", testHighestRunnablePriority},
     {"testResourceSuspensionReplaysFromCache", testResourceSuspensionReplaysFromCache},
@@ -1995,6 +2021,8 @@ constexpr test::TestCase kTests[] = {
     {"testACommandHoldsOneLanePastAChunk", testACommandHoldsOneLanePastAChunk},
     {"testALoneDenseCommandRunsWhole", testALoneDenseCommandRunsWhole},
     {"testALoneStreamedRequestRunsPassesWithinG", testALoneStreamedRequestRunsPassesWithinG},
+    {"testAGroupsPassesHoldTheirLayersWeights", testAGroupsPassesHoldTheirLayersWeights},
+    {"testJoinedLanesKeepToTheirRows", testJoinedLanesKeepToTheirRows},
     {"testThePairBoundIsPerLayerAndOnlyRowsMeetIt", testThePairBoundIsPerLayerAndOnlyRowsMeetIt},
     {"testEveryContendedUnitWithinItsBound", testEveryContendedUnitWithinItsBound},
     {"testAContendedSpillLaneKeepsItsGroupRows", testAContendedSpillLaneKeepsItsGroupRows},

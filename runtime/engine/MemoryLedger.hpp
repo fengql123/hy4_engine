@@ -229,9 +229,6 @@ struct TakeRights final {
   Reserves reserves = Reserves::None;
   bool rebuiltPools = false;      // pool units that cost only their rebuild (PoolState::rebuildOnly)
   bool storeAboveFloor = false;   // the other pools' units above their floors
-  // HY4_START_SHED=1, default off: a start that lacks bytes
-  // goes on to the store's chunks above their floors past a pending cache write.
-  bool storePastPending = false;
   bool passCommand = false;       // the command between passes its work supersedes
   uint64_t convertLane = 0;       // the request whose own lane may convert to Spill; 0: none
   Lanes lanes = Lanes::None;

@@ -51,6 +51,11 @@ struct CommandLimits final {
   // Keep a projection tile within one lane if its arithmetic changes
   // with tile length. One permits arbitrary joins.
   uint32_t joinAlignment = 1;
+  // The most rows of a command of several lanes.
+  uint32_t joinedRows = std::numeric_limits<uint32_t>::max();
+  // The most layers of a pass that takes several chunks through them one after the other, whose weights stay in memory
+  // until the last chunk has used them; 0 for no bound.
+  uint32_t groupLayers = 0;
   bool operator==(const CommandLimits &) const = default;
 };
 
@@ -80,7 +85,6 @@ struct CommandSample final {
   double wallMilliseconds = 0.0;
   double imageEncodeMilliseconds = 0.0;   // the encode command ahead of a prefill (Runtime::prefillAsync)
   bool representative = true;             // false when the completion added work (the Neural Engine FFN's rerun)
-  bool ran = true;                        // false when the pass's results were read back and nothing ran
 };
 
 // What planning asks a model. Engine thread, no command in flight; no allocation beyond the result.

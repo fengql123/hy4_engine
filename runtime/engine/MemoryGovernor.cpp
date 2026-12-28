@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): runtime/engine/MemoryGovernor.cpp at upstream commit d40c250f. Unchanged.
+// Derived from Splash (Apache-2.0): runtime/engine/MemoryGovernor.cpp at upstream commit d40c250f. Modified for the Hy4 engine.
 #include "engine/MemoryGovernor.hpp"
 
 #include "Checked.hpp"

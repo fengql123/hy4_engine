@@ -867,7 +867,7 @@ void testTakeRightsTable() {
        rights(immediate, {.bytes = kMiB, .hostRefused = true})},
       {"start", rights(start, {.bytes = kMiB, .kv = true}),
        {.units = true, .waitsForWrites = true, .waitsForLandings = true, .inUse = false, .certainReuse = Reuse::All,
-        .reserves = Reserves::NextExtent, .rebuiltPools = true, .storeAboveFloor = true, .passCommand = false,
+        .reserves = Reserves::NextExtent, .rebuiltPools = true, .storeAboveFloor = false, .passCommand = false,
         .convertLane = 0, .lanes = Lanes::AtOrBelow}},
       {"optional", rights(optional, {.bytes = kMiB, .kv = true}),
        {.units = true, .waitsForWrites = false, .waitsForLandings = false, .inUse = false, .certainReuse = Reuse::ResumePoint,
@@ -951,16 +951,14 @@ void testThePoolsAndWritesEachClaimTakes() {
     return ledger.available(spec, {.bytes = kGiB, .hostRefused = hostRefused}, 0, critical ? MemoryPressure::Critical : MemoryPressure::Normal) / kMiB;
   };
   // 1 cache that frees now, 2 cache that needs a write, 32 a store unit, 64
-  // a unit that costs only its rebuild. Deviations from the fork:
-  // only a start and the host take a unit that costs only its rebuild
-  // (587dac4), and a start that can wait sheds the store above its floor
-  // (de5f0a5).
+  // a unit that costs only its rebuild. One deviation from Splash: only a
+  // start and the host take a unit that costs only its rebuild.
   require(counted({.cls = ClaimClass::InService}) == 1 + 2 + 32, "in-service work took the wrong units");
   require(counted({.cls = ClaimClass::InService, .timing = NeedTiming::Immediate}) == 1,
           "an Immediate in-service claim took a write, the store or a rebuild-only unit");
   require(counted({.cls = ClaimClass::InService}, false, true) == 1,
           "a need the host refused took a write, the store or a rebuild-only unit");
-  require(counted({.cls = ClaimClass::Start}) == 1 + 2 + 32 + 64, "a start that can wait did not take a write, the store and the rebuild-only unit");
+  require(counted({.cls = ClaimClass::Start}) == 1 + 2 + 64, "a start took the store or no write");
   require(counted({.cls = ClaimClass::Optional, .requestId = 1, .timing = NeedTiming::Immediate}) == 1,
           "optional work took a write, the store or a rebuild-only unit");
   require(counted({.cls = ClaimClass::Growth, .timing = NeedTiming::Immediate}) == 1,

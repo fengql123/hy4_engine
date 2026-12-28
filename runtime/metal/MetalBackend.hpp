@@ -204,6 +204,9 @@ struct ComputeDispatch {
   // Textures at indices of the texture argument table; a dispatch that binds one also binds its buffer.
   std::vector<TextureBinding> textures = {};
   uint32_t threadgroupBytes = 0;
+  // Whether it may run beside the dispatches before it, back to the last one without this: none of them writes what
+  // another of them reads or writes, through a binding or an address. Any other dispatch waits for all before it.
+  bool beside = false;
 };
 
 // A host step's round trip on the host clock (AwakeClock, the time base of

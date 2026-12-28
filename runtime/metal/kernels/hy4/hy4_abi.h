@@ -61,9 +61,28 @@ struct Hy4ResidualParams {
   uint32_t add_shared;
 };
 
+// p1_advance: a branch's residual update and the next branch's input in one (p1_update: the update alone). residual: 0 leaves the
+// streams as they are (nothing before them), 1 adds the branch x, 2 the sum of x and the other rows.
+struct Hy4AdvanceParams {
+  uint32_t rows;
+  uint32_t residual;
+  float norm_eps;
+  float hc_eps;
+  float post_magnitude;
+  uint32_t pad0, pad1, pad2;
+};
+
 struct Hy4KeyParams {
   uint32_t heads;
   float eps;
+};
+
+// history.metal. capacity: rows from the steps of a block of 64 keys to those of the next.
+struct Hy4HistoryParams {
+  uint32_t rows;
+  uint32_t capacity;
+  float eps;
+  uint32_t pad0;
 };
 
 // Hyper-connection pre-mix of rows of HY4_STREAMS streams (bf16 [rows][4][3072]):
@@ -215,26 +234,50 @@ struct Hy4MergeParams {
   uint32_t pad0;
 };
 
-// Window attention of a prompt tile from expanded keys and values (window.metal): a pass of rows row0 .. of the tile (a
-// multiple of 64 from a multiple of 64), whose row 0 is at position `first`; ring slot of a position: (position - base) & 1023.
+// Attention of a prompt tile over a range of tokens from expanded keys and values (window.metal): `rows` rows, the first at position
+// `first`; ring slot of a position: (position - base) & mask. Key column 0 of a 64-row block is position origin + slide * the
+// block's first row.
+#define HY4_WINDOW_TILE 32       // key columns whose probabilities are normalised together
+#define HY4_WINDOW_COLUMNS 2048  // the most key columns a row has
+#define HY4_WINDOW_SUMS 14       // of a score: 32 plain inputs or 8 rotary ones each
+#define HY4_WINDOW_TOKENS 2560   // the most a pass's rows see, with those before them
 struct Hy4WindowParams {
-  uint32_t row0;
+  uint32_t rows;
   uint32_t heads;
-  uint32_t q_stride;      // the roped queries' row stride (head h at h * 256: 192 plain, 64 rotary)
   uint32_t first;
   uint32_t base;
-  uint32_t window;        // keys a row sees including itself (<= 512)
+  uint32_t mask;          // the rings' slots - 1
+  uint32_t window;        // keys a row sees including itself
+  uint32_t origin;        // as an int: may lie before the prompt
+  uint32_t slide;         // 1 over a window, 0 over a range that starts at the prompt
+  uint32_t columns;       // a multiple of HY4_WINDOW_TILE
   float scale;
-  uint32_t pad0;
+  uint32_t plain;         // 1: win_values leaves the gates out
 };
-// The cached latents of tokens first .. of a sequence for the kv_b product, their rotary keys into the ring (win_gather).
+// The cached latents of tokens first .. of a sequence for the kv_b product, and their rotary keys, from position `base` on (win_gather).
 struct Hy4WindowGather {
   uint32_t first;
   uint32_t begin, limit;  // the tokens read from the pages: [begin, limit); the others are 0 (before the prompt, or never attended)
   uint32_t base;
   uint32_t extent_pages;
   uint32_t layer_offset;
-  uint32_t pad0, pad1;
+};
+
+// Attention of a prompt's rows over tokens of their own in the latent form (picked.metal): row t at position first + t attends the
+// tokens of its selected groups (selected[t][HY4_INDEX_LIST]: top groups, then its own) if its group is past `top` (0: no row
+// selects), else the last `window` tokens up to itself (0: all of them).
+#define HY4_PICK_TILES 64  // of 32 tokens: the most a row attends
+#define HY4_PICK_HEADS 32  // a threadgroup takes
+#define HY4_PICK_SUMS 20   // of a score: 32 inputs of the latent or 16 rotary ones each
+struct Hy4PickParams {
+  uint32_t first;
+  uint32_t rows;
+  uint32_t heads;
+  uint32_t top;
+  uint32_t window;
+  uint32_t extent_pages;
+  uint32_t layer_offset;
+  float scale;
 };
 
 // The heads' outputs: o[t][h * 256 + v] = (sum_j W_UV[h][v][j] o_lat[t][h][j]) * sigmoid(gate[t][h * 256 + v])
@@ -255,7 +298,7 @@ struct Hy4RouteParams {
 };
 
 // Lossy (decode widths only, HY4_EXPERT_BIAS > 0): as Hy4RouteParams, but the top_k is taken of
-// s + bias - penalty * [expert not resident in the expert store]; w uses the unbiased s. The exact top_k
+// s + bias - penalty * [expert not in memory as the layer is routed]; w uses the unbiased s. The exact top_k
 // (no penalty) is written as well, for the changed-pick counters.
 struct Hy4RouteBiasParams {
   uint32_t rows;

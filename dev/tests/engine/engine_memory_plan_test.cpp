@@ -373,6 +373,64 @@ void testContextBoundNames() {
           "the context bound is misnamed");
 }
 
+// Hy4-flash's KV as hy4::pagesFor lays it out: 42 layers of one int8 head, 12 of them with full attention and an index, the
+// others behind a window of 512 tokens, and the pages behind it packed to 4 bits.
+kv::Layout hy4Layout() {
+  kv::Layout layout;
+  layout.attentionLayers = 42;
+  layout.kvHeads = 1;
+  layout.headDimension = 288;
+  layout.format = kv::Format::Int8;
+  layout.valuesTokenMajor = true;
+  layout.windowTokens = 512;
+  layout.indexedLayers = 0xFFF;
+  layout.windowedLayers = ((uint64_t{1} << layout.attentionLayers) - 1) & ~layout.indexedLayers;
+  layout.indexDimension = 128;
+  layout.packedSlim = true;
+  return layout;
+}
+
+// What the plan gives Hy4's experts under the limits of a 24, a 36 and a 48 GB Mac: all but the KV of one context, of which
+// 85% are their floor, or all of them where that leaves the context its KV. A size is theirs exactly.
+void testHy4ExpertsTakeWhatOneContextLeaves() {
+  constexpr uint64_t all = 35'171'434'496, least = 1'341'423'616, rest = 5'288'148'992;
+  const kv::Layout layout = hy4Layout();
+  const uint32_t extentPages = layout.minimumExtentPages();
+  const uint64_t extent = uint64_t{extentPages} * layout.bytesPerModelPage();
+  require(layout.valid() && extentPages == 128 && extent == 103'612'416, "Hy4's KV extent changed");
+  const auto planned = [&](uint64_t budget, uint32_t context, StreamedSetting setting = {}) {
+    StreamedMemoryInputs in;
+    in.hardBudgetBytes = budget;
+    in.fixedBytes = rest + extent;
+    in.kvLayout = layout;
+    in.windowTokens = in.requestedContextTokens = context;
+    in.experts = {all, least, setting};
+    return planStreamedMemory(in);
+  };
+  for (const uint64_t gib : {19, 31, 36})
+    for (const uint32_t context : {65'536u, 200'000u, 262'144u}) {
+      const std::string what = std::to_string(gib) + " GiB, a context of " + std::to_string(context) + " tokens";
+      const StreamedMemoryResult result = planned(gib * kGiB, context);
+      require(result.plan && result.plan->expertBytes > least && result.plan->expertBytes < all, what + ": not streamed");
+      require(!result.plan->expertFloorBytes && result.plan->expertFloorShare == 0.85, what + ": another floor");
+      // Full: the window, the first four pages, two commands' and the open one.
+      const uint64_t pages = (context + model::ExecutionLimits::speculativeScratchTokens + kv::kPageTokens - 1) / kv::kPageTokens;
+      const uint64_t needed = kvPagesBytes(layout, pages, 16 + 4 + 2 * 64 + 1, extentPages);
+      const uint64_t room = gib * kGiB - rest - result.plan->expertBytes;
+      require(room >= needed && room - needed < extent, what + ": the KV's room is not one context's");
+    }
+  for (const uint32_t context : {65'536u, 262'144u})
+    require(planned(43 * kGiB, context).plan.value().expertBytes == 0, "43 GiB do not hold every expert");
+  const StreamedMemoryResult sized = planned(31 * kGiB, 65'536, {StreamedSetting::Mode::Size, 8 * kGiB});
+  require(sized.plan && sized.plan->expertBytes == 8 * kGiB && sized.plan->expertFloorBytes == 8 * kGiB,
+          "a size of --expert-memory is not the store's cap and floor");
+  const StreamedMemoryResult small = planned(31 * kGiB, 65'536, {StreamedSetting::Mode::Size, kGiB});
+  require(!small.plan && small.error.starts_with("--expert-memory of 1024 MiB is less than its smallest store"),
+          "a store smaller than a layer was planned");
+  const StreamedMemoryResult refused = planned(6 * kGiB, 65'536);
+  require(!refused.plan && refused.requiredBytes > 6 * kGiB, "a budget below the floors was planned");
+}
+
 } // namespace
 
 void testDeviceValidationNamesTheMacosFloor() {
@@ -432,6 +490,7 @@ void testDeviceValidationMessageNamesWhatTheMacHas() {
 
 int main() {
   try {
+    testHy4ExpertsTakeWhatOneContextLeaves();
     testUnifiedElasticBudget();
     testBf16BudgetAndStatus();
     testMinimumHoldsTheWarmupRunway();

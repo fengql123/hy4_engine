@@ -506,6 +506,10 @@ uint32_t Scheduler::lengthClass(std::span<const model::PrefillLane> lanes) noexc
   return uint32_t(std::bit_width(rows - 1)) << 8 | uint32_t(std::bit_width(deepest));
 }
 
+uint32_t Scheduler::mostLayers(uint64_t rows) const noexcept {
+  return rows > kChunk && config_.limits.groupLayers ? config_.limits.groupLayers : config_.limits.maximumPasses;
+}
+
 uint32_t Scheduler::layersWithinG(uint32_t first, double median, uint32_t lengthClass,
                                   const Measured *command) const {
   const uint32_t layers = config_.limits.maximumPasses;
@@ -525,10 +529,10 @@ uint32_t Scheduler::layersWithinG(uint32_t first, double median, uint32_t length
   return std::max(count, 1u);
 }
 
-uint32_t Scheduler::boundedPasses(uint32_t first, double median, uint32_t lengthClass,
+uint32_t Scheduler::boundedPasses(uint32_t first, double median, uint32_t lengthClass, uint64_t rows,
                                   const Measured *command) const {
   const uint32_t left = config_.limits.maximumPasses - first;
-  const uint32_t fit = layersWithinG(first, median, lengthClass, command);
+  const uint32_t fit = std::min(layersWithinG(first, median, lengthClass, command), mostLayers(rows));
   return (left + fit - 1) / fit;
 }
 
@@ -541,7 +545,7 @@ uint32_t Scheduler::passesFor(std::span<const model::PrefillLane> lanes, bool gr
   const double scale = std::max({1.0, double(rowsOf(lanes)) / measured_->rows,
                                  measured_->pairs ? double(layerPairs(lanes)) / double(measured_->pairs) : 1.0});
   const uint32_t passes = passesOver(layers, measured_->layerMilliseconds * scale);
-  return std::max(passes, boundedPasses(0, measured_->layerMilliseconds * scale, lengthClass(lanes), nullptr));
+  return std::max(passes, boundedPasses(0, measured_->layerMilliseconds * scale, lengthClass(lanes), rowsOf(lanes), nullptr));
 }
 
 uint32_t Scheduler::passesOver(uint32_t layers, double layerMilliseconds) const {
@@ -559,7 +563,7 @@ BatchPlan Scheduler::nextPass(const BatchPlan &plan) const {
   BatchPlan next = followingPass(plan, layers);
   if (command_.timed && command_.attended)
     next.passes = next.pass + boundedPasses(next.layer, command_.layerMilliseconds,
-                                            command_.lengthClass, &command_);
+                                            command_.lengthClass, command_.rows, &command_);
   return next;
 }
 
@@ -642,7 +646,8 @@ std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready
       continue;
     std::vector<model::PrefillLane> with = lanes;
     with.push_back({view->processed, rows, view->shape.indexPages});
-    if (rowsOf(with) > unitRows || lanesPastChunk(with) > config_.limits.lanesPastChunk || !withinPairs(with))
+    if (rowsOf(with) > std::min(unitRows, config_.limits.joinedRows) ||
+        lanesPastChunk(with) > config_.limits.lanesPastChunk || !withinPairs(with))
       continue;
     const uint32_t joined = passesFor(with, group);
     members.push_back(*view);
@@ -891,9 +896,6 @@ void Scheduler::complete(const BatchPlan &plan, std::span<const StepResult> resu
       decodeDebtMilliseconds_ += decodeShare_ * wallMilliseconds;
     }
   }
-  // A prompt pass that ran nothing, its results read back, was no turn: the prompts keep theirs.
-  if (prefill && !sample.ran)
-    lastCommittedKind_ = WorkKind::Decode;
   // The next unit waits for decoders whose memory lands (waitsForDecoders)
   // until this one has ended for as long as it took, at most the decode gap
   // target: a unit beside a decoder is sized to that, where the command that

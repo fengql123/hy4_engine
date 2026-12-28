@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): runtime/metal/kernels/common/lane_bindings.h at upstream commit d40c250f. Modified for the Hy4 engine.
+// Derived from Splash (Apache-2.0): runtime/metal/kernels/common/lane_bindings.h at upstream commit d40c250f. Unchanged.
 #pragma once
 
 #include "metal/abi/ExecutionGeometry.h"

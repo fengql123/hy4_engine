@@ -80,6 +80,7 @@ struct Hy4Projection final {
 // A sublayer's hyper-connection (fn [mixes][12288], base [mixes], scale [2 or 1], fp32).
 struct Hy4HyperWeights final {
   metal::MetalBuffer fn;
+  metal::MetalBuffer halves;   // fn for a prompt pass (kernels/hy4/streams.metal)
   metal::MetalBuffer base;
   metal::MetalBuffer scale;
 };
@@ -170,16 +171,19 @@ public:
   // The n-grams of positions [first, first + count) of the sequence.
   [[nodiscard]] std::vector<std::array<uint32_t, 3>> histories(std::span<const uint32_t> tokens, uint64_t first,
                                                                uint32_t count) const;
-  // HOST: one layer's rows of explicit n-grams into `rows` / `mask`; `adopt` first finishes
-  // the prefetches in flight (SparseRowStore::stage).
+  // HOST: one layer's rows of explicit n-grams into `rows` / `mask`. A job waits for its own rows only,
+  // never for a read-ahead, which may be another request's (SparseRowStore::stage).
   struct Job final {
     uint32_t layer = 0;
     std::span<const int32_t> lookup;
     std::vector<std::array<uint32_t, 3>> histories;
     uint16_t *rows = nullptr;
     uint32_t *mask = nullptr;
-    bool adopt = false;
+    // Told, on the reading thread and before wait() returns, whether the rows are in place (rowsAsync). Must not throw.
+    std::function<void(bool)> then{};
   };
+  // HOST: opens a layer's table, for jobs started later from another thread.
+  void open(uint32_t layer) const;
   // A job running on the tables' own threads; wait() returns once its rows are in place and rethrows its failure.
   class Pending final {
   public:

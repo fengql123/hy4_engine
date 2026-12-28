@@ -420,16 +420,15 @@ kernel void mla_attend(device const float *q_latent [[buffer(0)]],
 
 // Lossy (HY4_EXPERT_BIAS > 0, decode widths only). The same election as hy4_route, twice: first the
 // exact top_k (written to `exact`, for counting only), then the top_k of s + bias - penalty for every
-// expert that has a record (present: a masked expert costs nothing) and whose store address is 0 (not
-// resident). The weights are the unbiased s of the biased picks.
+// expert that is `away` as this layer is routed (ExpertStore::away: not in memory; a masked expert costs
+// nothing). The weights are the unbiased s of the biased picks.
 [[host_name("hy4_route_bias")]] kernel void route_bias(device const float *logits [[buffer(0)]],
                                                        device const float *bias [[buffer(1)]],
                                                        device uint *chosen [[buffer(2)]],
                                                        device float *weights [[buffer(3)]],
-                                                       device const ulong *resident [[buffer(4)]],
-                                                       device const uint *present [[buffer(5)]],
-                                                       device uint *exact [[buffer(6)]],
-                                                       constant Hy4RouteBiasParams &p [[buffer(7)]],
+                                                       device const uint *away [[buffer(4)]],
+                                                       device uint *exact [[buffer(5)]],
+                                                       constant Hy4RouteBiasParams &p [[buffer(6)]],
                                                        uint row [[threadgroup_position_in_grid]],
                                                        uint tid [[thread_index_in_threadgroup]],
                                                        uint simd [[simdgroup_index_in_threadgroup]],
@@ -441,7 +440,7 @@ kernel void mla_attend(device const float *q_latent [[buffer(0)]],
   const float base = tid < p.experts ? score + bias[tid] : -INFINITY;
   for (uint pass = 0; pass < 2; ++pass) {
     float choice = base;
-    if (pass == 1 && tid < p.experts && present[tid] != 0 && resident[tid] == 0) choice -= p.penalty;
+    if (pass == 1 && tid < p.experts && away[tid] != 0) choice -= p.penalty;
     for (uint k = 0; k < p.top_k; ++k) {
       const float value = simd_max(choice);
       const uint index = simd_min(choice == value ? tid : ~0u);

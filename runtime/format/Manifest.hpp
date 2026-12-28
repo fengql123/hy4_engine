@@ -23,7 +23,7 @@ struct Matrix {
   }
   std::vector<uint32_t> constants() const {
     std::vector<uint32_t> c{rateCode(),mult,mask,blockOut};
-    if (!custom() && window==16) c.push_back(window);
+    if (!custom()) c.push_back(window);
     if (custom()) c.insert(c.end(),{window|(rot<<8),mask1,std::bit_cast<uint32_t>(factor)});
     return c;
   }

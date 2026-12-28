@@ -18,6 +18,7 @@
 namespace splash::hy4 {
 namespace {
 using Clock=std::chrono::steady_clock;
+constexpr uint32_t kChunk=model::ExecutionLimits::prefillTokenBudget;
 bool tracePassStats() {
     static const bool on=[]{const char *f=std::getenv("HY4_PASS_STATS");return f && std::string_view(f)=="1";}();
     return on;
@@ -35,12 +36,15 @@ uint32_t verifiable(uint32_t position,uint32_t rows,std::array<uint32_t,2> ends)
 
 Runtime::Runtime(MetalBackend &g,const Weights &w,Target &t,prefetch::ExpertStore &s,
                  kv::PageStorage &k,RuntimeConfig c)
-    :gpu(g),layout(w.layout),target(t),store(s),kv(k),config(c),tails(c.tailBytes),elastic{&s},slots(c.lanes) {
+    :gpu(g),layout(w.layout),target(t),store(s),kv(k),config(c),elastic{&s},slots(c.lanes) {
     if (!c.lanes || c.lanes>model::ExecutionLimits::maximumBatchWidth || c.eos>=layout.vocabularySize)
         throw std::invalid_argument("Hy4 runtime configuration");
-#ifdef HY4_BACKEND_BENCHMARK
-    if (const char *rows=std::getenv("HY4_PASS_FORCE_ROWS")) chooser.fixedRows=uint32_t(std::stoul(rows));
-#endif
+    // For measurements: every request drafts this many tokens a pass, 0 to 5, and verifies them all.
+    if (const char *drafts=std::getenv("HY4_DRAFT_TOKENS"); drafts && *drafts) {
+        const std::string_view n(drafts);
+        if (n.size()!=1 || n[0]<'0' || n[0]>char('0'+adaptive::kDepths)) throw std::invalid_argument("HY4_DRAFT_TOKENS expects 0..5");
+        chooser.fixedRows=1+uint32_t(n[0]-'0');
+    }
     auto buf=[&](size_t n,const char *label){return gpu.allocateBuffer(n,metal::BufferStorage::Shared,label);};
     if (c.draft) {
         draftRows=w.draft.block;
@@ -54,7 +58,7 @@ Runtime::Runtime(MetalBackend &g,const Weights &w,Target &t,prefetch::ExpertStor
         slot.page=buf(pages*sizeof(SplashKvPage),"Hy4 lanes page");
         slot.index=buf(pages*sizeof(SplashKvPage),"Hy4 lanes index");
         slot.pending=buf(layout.indexPendingBytes(),"Hy4 lanes pending");
-        slot.next=buf(layout.indexPendingBytes()*draftRows,"Hy4 lanes next");
+        slot.next=buf(layout.indexPendingBytes()*std::max(draftRows,config.blocks),"Hy4 lanes next");
         if (draftListBytes) slot.draftLists=buf(draftListBytes*draftRows,"Hy4 lanes draftLists");
         slot.previous=buf(layout.hiddenSize*activationBytes(),"Hy4 lanes previous");
     }
@@ -66,9 +70,10 @@ Runtime::Runtime(MetalBackend &g,const Weights &w,Target &t,prefetch::ExpertStor
 model::CommandLimits Runtime::commandLimits() const noexcept {
     // Experts stream from the SSD: a prompt command may run in passes of
     // layers, at most one a layer (Splash's model::commandLimits).
-    return {.commandRows=model::ExecutionLimits::prefillTokenBudget,.layers=layout.layers,
+    // Several chunks of one request go through a pass's layers together where not all experts fit.
+    return {.commandRows=config.blocks*kChunk,.layers=layout.layers,
             .maximumPasses=layout.layers,.lanes=config.lanes,.streamsWeights=true,
-            .joinAlignment=std::max(1u,config.tileRows)};
+            .joinAlignment=std::max(1u,config.tileRows),.joinedRows=kChunk,.groupLayers=config.groupLayers};
 }
 StateAdmission Runtime::start(const ModelRequest &r,bool resuming) {
     for (uint32_t i=0;i<slots.size();++i) if (!slots[i].busy) {
@@ -90,7 +95,7 @@ StateAdmission Runtime::start(const ModelRequest &r,bool resuming) {
         // admission; with lazy staging its later passes find them cached.
         if (lane.promptTokens.size()>r.restoredTokens)
             target.prefetchHistory(lane.promptTokens,r.restoredTokens,uint32_t(std::min<uint64_t>(
-                lane.promptTokens.size()-r.restoredTokens,model::ExecutionLimits::prefillTokenBudget)));
+                lane.promptTokens.size()-r.restoredTokens,kChunk)));
         lane.committed=r.restoredTokens;
         lane.resuming=resuming;
         lane.slot=i;
@@ -105,7 +110,10 @@ void Runtime::suspend(uint64_t id) {
     auto &lane=requests.at(id);
     slots.at(lane.slot.value()).busy=false;
     lane.slot.reset();
-    lane.checkpoint.reset();
+    if (reading==id) {
+        reading.reset();
+        readingEnds=true;
+    }
 }
 void Runtime::end(uint64_t id) {
     chooser.end(id);
@@ -122,15 +130,12 @@ std::shared_ptr<StateReservation> Runtime::reserveState(uint64_t,uint32_t tokens
 }
 std::shared_ptr<const CompositeState> Runtime::snapshot(uint64_t id) {
     auto &r=requests.at(id);
-    auto b=std::make_shared<Boundary>(r.committed,config.states);
-    r.checkpoint=b;
-    return b;
+    return std::make_shared<Boundary>(r.committed,config.states);
 }
 std::unique_ptr<StateRestore> Runtime::beginRestore(uint64_t id,uint32_t n,
     std::shared_ptr<const CompositeState> state,bool,std::function<void()> done) {
     auto b=std::dynamic_pointer_cast<const Boundary>(state);
     if (!b || b->position!=n || requests.at(id).committed!=n) throw std::logic_error("invalid Hy4 checkpoint");
-    requests.at(id).checkpoint=b;
     return b->load(std::move(done));
 }
 std::optional<std::string> Runtime::provideMask(uint64_t id,std::span<const uint32_t> words,
@@ -193,12 +198,13 @@ struct Runtime::Ticket final : ModelBatchTicket {
     model::LayerRange layers;
     uint32_t pass=0,passes=1;
     bool ends() const noexcept {return layers.end==rt.layout.layers;}
-    std::shared_ptr<const Boundary> tail;
-    std::vector<PromptTail::Bytes> pieces;
     uint64_t reads;
     model::CommandSample result;
     struct Interval {uint32_t row,count;};
     std::vector<Interval> intervals;
+    // The command's rows: one chunk of all requests', or several of one's prompt.
+    std::vector<Sequence> sequences;
+    std::vector<Chunk> blocks;
     std::vector<ModelBatchItem> items;
     metal::CommandTicket command;
     Ticket(Runtime &r,const BatchPlan &plan,std::span<const ModelBatchItem> in)
@@ -213,52 +219,6 @@ struct Runtime::Ticket final : ModelBatchTicket {
             }
          }
     bool ready() const noexcept override {return mask || restored || command.ready();}
-    // Only a terminal prefill can consume a saved strip. Its output pages
-    // are private, and start after the immutable, restored KV chain. The
-    // command's first pass finds the strip, then none of them runs, and the last copies it back.
-    bool prepareTail(Request &r,Slot &slot,const ModelBatchItem &item,const MetalBuffer &lists) {
-        if (!layers.first) r.strip.reset();
-        else if (!ends()) return restored=r.strip!=nullptr;
-        if (r.strip) addressTail(r,slot,item,lists,r.prompt-uint32_t(r.strip->suffix.size()));
-        else {
-            auto b=r.checkpoint.lock();
-            if (!b || b->slot || b->position>=r.prompt || r.prompt-b->position>rt.config.tileRows ||
-                b->position<r.committed || !addressTail(r,slot,item,lists,b->position)) return false;
-            tail=std::move(b);
-            if (!layers.first && tail->position==r.committed)
-                r.strip=rt.tails.find(tail,std::span(r.history).subspan(tail->position),pieces);
-        }
-        restored=r.strip!=nullptr;
-        if (restored && ends()) {
-            r.strip->restore(pieces);
-            r.strip.reset();
-            // The following decode is now the expert store's first step.
-            r.boundary=true;
-        }
-        return restored;
-    }
-    // The memory of the prompt's rows from `position` on: a strip is saved from it and copied back to it.
-    bool addressTail(const Request &r,const Slot &slot,const ModelBatchItem &item,const MetalBuffer &lists,uint32_t position) {
-        if (!rt.config.tailBytes || r.resuming || r.history.size()!=r.prompt ||
-            item.pageSources || items.size()!=1) return false;
-        const auto end=(r.prompt+kv::kPageTokens-1)/kv::kPageTokens;
-        if (end>item.pageTable.size()) return false;
-        for (size_t j=position/kv::kPageTokens;j<end;++j) {
-            auto page=item.pageTable[j];
-            if (rt.kv.form(page)!=kv::PageForm::Full) return false;
-            auto parts=rt.kv.spans(page);
-            pieces.insert(pieces.end(),parts.begin(),parts.end());
-        }
-        auto add=[&](const MetalBuffer &buf,size_t n) {
-            pieces.emplace_back(static_cast<std::byte *>(buf.contents()),n);
-        };
-        if (r.prompt%HY4_INDEX_GROUP) add(slot.next,rt.layout.indexPendingBytes());
-        if (lists && r.prompt>HY4_INDEX_GROUP*HY4_INDEX_LIST)
-            add(lists,rt.draftListBytes);
-        add(rt.hidden,rt.layout.hiddenSize*activationBytes());
-        add(rt.logits,rt.layout.vocabularySize*sizeof(float));
-        return true;
-    }
     model::CommandSample sample() const noexcept override {return result;}
     // A decode pass's outcome for the chooser: what was proposed, verified and accepted, and what the pass took.
     void learn(std::span<const ModelStepResult> steps,const metal::CommandTiming &timing,double targetGpuMs) {
@@ -294,6 +254,7 @@ struct Runtime::Ticket final : ModelBatchTicket {
     std::vector<ModelStepResult> wait() override {
         metal::CommandTiming timing;
         if (!mask && !restored) timing=command.wait();
+        if (!decode && !mask && !restored && !rt.target.whole()) timing=rt.again(*this);
         const double targetGpuMs=timing.busySeconds*1000;
         const double done=start?awakeMilliseconds():0;
         double stateMs=0,rejectMs=0,selectMs=0;
@@ -342,9 +303,10 @@ struct Runtime::Ticket final : ModelBatchTicket {
                 const double stamp=start?awakeMilliseconds():0;
                 r.committed=r.history.size();
                 auto pendingBytes=rt.layout.indexPendingBytes();
+                // Those behind the last valid row, or the prompt command's last chunk.
                 if (r.committed%HY4_INDEX_GROUP)
                     std::memcpy(slot.pending.contents(),
-                        static_cast<const uint8_t *>(slot.next.contents())+pendingBytes*accepted,pendingBytes);
+                        static_cast<const uint8_t *>(slot.next.contents())+pendingBytes*(decode ? accepted : (count-1)/kChunk),pendingBytes);
                 auto h=rt.layout.hiddenSize;
                 // With an anchor followed by A accepted proposals the
                 // last valid target input is row A. Prefill stores only its tail.
@@ -358,10 +320,6 @@ struct Runtime::Ticket final : ModelBatchTicket {
                 }
                 if (start) stateMs+=awakeMilliseconds()-stamp;
                 if (decode || r.committed<r.prompt) continue;
-                if (tail && !restored) rt.tails.save(tail,std::span(r.history).subspan(tail->position),pieces);
-                if ((tail || restored) && std::getenv("HY4_TAIL_STATS"))
-                    std::fprintf(stderr,"MEASURED prompt_tail request %llu hit %u bytes %zu\n",
-                        static_cast<unsigned long long>(item.requestId),unsigned(restored),rt.tails.bytes());
                 if (!r.score.empty()) {
                     for (auto id:r.score) step.scoreLogits.push_back(scores(0)[id]);
                     step.finished=true;
@@ -372,7 +330,7 @@ struct Runtime::Ticket final : ModelBatchTicket {
                     r.resuming=false;
                     continue;
                 }
-                rt.select(r,step,scores(0),r.committed,restored ? std::nullopt : std::optional(row));
+                rt.select(r,step,scores(0),r.committed,row);
             } catch (const std::domain_error &e) {
                 step.failure=e.what();
             }
@@ -382,9 +340,8 @@ struct Runtime::Ticket final : ModelBatchTicket {
             rt.target.settle();
             if (layers.end>1) rt.store.commit(kept,rt.config.trace,layers.end);
         }
-        result.work.weightReadBytes=rt.store.counters().read-reads;
-        // A restored pass ran nothing: without a time no later command is sized by it (Scheduler::complete).
-        result.ran=!restored;
+        // Reads ahead that an earlier command asked for may have been taken back since.
+        result.work.weightReadBytes=std::max(rt.store.counters().read,reads)-reads;
         if (!restored) result.wallMilliseconds=std::chrono::duration<double,std::milli>(Clock::now()-begin).count();
         if (!mask) {rt.lastWasDecode=decode && !restored; rt.lastDecodeEnd=Clock::now();}
         if (decode && !mask && !restored) learn(steps,timing,targetGpuMs);
@@ -533,13 +490,44 @@ void Runtime::propose(Ticket &ticket,std::span<const ModelBatchItem> items) {
     }
 }
 
+// The GPU runs the first layers while the graph of the later ones is built. The command that ends the layers ends with the choice of `chosen`
+// tokens.
+metal::CommandTicket Runtime::send(std::span<const Chunk> blocks,model::LayerRange layers,uint32_t chosen,std::function<void()> completion) {
+    CommandGraph graph;
+    auto next=target.parts(blocks,kv,hidden,logits,blocks.front().decode,layers.first,layers.end);
+    bool choosing=layers.end==layout.layers;
+    return gpu.submitCommandPartsAsync([&] {
+        graph=CommandGraph{};
+        if (next(graph)) return graph.command();
+        if (!std::exchange(choosing,false)) return metal::Command{};
+        graph.add("hy4_choose",{logits,draws,choices},layout.vocabularySize/128,{HY4_CHOICE_BLOCKS/8,chosen,1});
+        return graph.command();
+    },std::move(completion));
+}
+// A prompt command that the Neural Engine did not finish, from its chunks' first layer on, now by the GPU alone: the streams that the command
+// started from are overwritten.
+metal::CommandTiming Runtime::again(Ticket &ticket) {
+    const uint32_t end=ticket.layers.end,most=ticket.blocks.size()>1 ? config.groupLayers : end;
+    metal::CommandTiming timing;
+    for (uint32_t done=end,first=0;first<end;first=done) {
+        target.settle();
+        if (done>1) store.commit(0,config.trace,done);
+        done=std::min(first+most,end);
+        timing=send(ticket.blocks,{first,done},uint32_t(ticket.items.size()),{}).wait();
+    }
+    target.repeated();
+    return timing;
+}
+
 std::unique_ptr<ModelBatchTicket> Runtime::submit(const BatchPlan &plan,
     std::span<const ModelBatchItem> items,std::function<void()> completion) {
     if (items.empty() || plan.pass>=plan.passes || (plan.kind!=WorkKind::Prefill && plan.passes!=1) ||
         plan.passes>layout.layers || !plan.pass!=!plan.layer || plan.layer+(plan.passes-plan.pass)>layout.layers)
         throw std::logic_error("invalid Hy4 command");
+    if (const auto broken=model::commandViolation(commandLimits(),plan,items)) throw std::logic_error(std::string(*broken));
     auto ticket=std::make_unique<Ticket>(*this,plan,items);
     if (ticket->mask) return ticket;
+    if (std::exchange(readingEnds,false)) store.endTurns();
     // The host's time since the last decode pass ended (0 after a prompt pass: that time is not a decode cost).
     if (ticket->decode && lastWasDecode)
         ticket->gapMs=std::max(0.0,std::chrono::duration<double,std::milli>(ticket->begin-lastDecodeEnd).count());
@@ -558,11 +546,8 @@ std::unique_ptr<ModelBatchTicket> Runtime::submit(const BatchPlan &plan,
         kv.writeEntries(item.pageTable,0,s.page);
         kv.writeIndexEntries(item.pageTable,0,s.index);
         boundary|=std::exchange(r.boundary,false);
-        if (!ticket->decode && begins) {
+        if (!ticket->decode && begins)
             r.history.insert(r.history.end(),item.inputTokens.begin(),item.inputTokens.end());
-            for (const auto &capture:item.stateCaptures)
-                r.checkpoint=std::dynamic_pointer_cast<Boundary>(capture.reservation);
-        }
     }
     if (ticket->decode) propose(*ticket,items);
     uint32_t rows=0;
@@ -584,46 +569,51 @@ std::unique_ptr<ModelBatchTicket> Runtime::submit(const BatchPlan &plan,
             return ticket;
         }
 #endif
-        if (!ticket->decode && ticket->prepareTail(r,s,item,s.draftLists)) return ticket;
         // A decode pass chooses a token after every row, a prompt's last one after its last.
         auto *how=static_cast<Hy4Draw *>(draws.contents())+ticket->intervals.back().row;
         if (ticket->decode) for (uint32_t j=0;j<n;++j) how[j]=r.sample.draw(r.committed+j+1).value_or(Hy4Draw{});
         else *how=r.sample.draw(r.history.size()).value_or(Hy4Draw{});
-        seq.push_back({r.history,r.committed,rows,n,s.page,s.index,s.pending,s.next,s.draftLists,s.sourceRow});
+        if (ticket->decode || n<=kChunk) seq.push_back({r.history,r.committed,rows,n,s.page,s.index,s.pending,s.next,s.draftLists,s.sourceRow});
+        else for (uint32_t at=0;at<n;at+=kChunk) {
+            // A chunk's pending index keys come from the one before it.
+            const auto keys=[&](uint32_t chunk) {return gpu.view(s.next,chunk*layout.indexPendingBytes(),layout.indexPendingBytes());};
+            const uint32_t chunk=at/kChunk;
+            seq.push_back({r.history,r.committed+at,0,std::min(kChunk,n-at),s.page,s.index,chunk ? keys(chunk-1) : s.pending,keys(chunk),s.draftLists,s.sourceRow});
+        }
         rows+=n;
         ticket->result.work.layerAttentionPairs+=uint64_t(n)*r.committed+uint64_t(n)*(n+1)/2;
     }
     ticket->result.work.attentionPairs=ticket->result.work.layerAttentionPairs*
         (ticket->layers.end-ticket->layers.first);
     if (ticket->start) ticket->graphStart=awakeMilliseconds();
-    const auto lineage=items.size()==1?requests.at(items.front().requestId).lineage:0;
-
-    const Chunk chunk{seq,rows,ticket->decode,boundary,false,lineage};
-    // The GPU runs the first layers while the graph of the later ones is built. The command that ends the layers ends with
-    // the choice of the tokens.
-    CommandGraph graph;
+    const auto &first=requests.at(items.front().requestId);
+    const auto lineage=items.size()==1?first.lineage:0;
+    ticket->sequences=std::move(seq);
+    if (const std::span<const Sequence> all(ticket->sequences);rows<=kChunk || ticket->decode)
+        ticket->blocks.push_back({all,rows,ticket->decode,boundary,false,lineage});
+    else for (size_t c=0;c<all.size();++c) ticket->blocks.push_back({all.subspan(c,1),all[c].rows,false,boundary && !c,false,lineage});
+    // Where the store has no room for all, prompts read the layers in turn.
+    const bool resident=!config.turns && store.holdsAll();
+    for (auto &block:ticket->blocks) block.resident=resident;
+    if (!ticket->decode && config.turns) {
+        const bool more=items.size()==1 && first.history.size()<first.promptTokens.size();
+        for (auto &block:ticket->blocks) {block.turns=more || ticket->blocks.size()>1; block.more=more;}
+        reading=more || !ticket->ends() ? std::optional(items.front().requestId) : std::nullopt;
+    }
     ticket->queuedAt=awakeMilliseconds();
     if (ticket->start) ticket->submit=ticket->queuedAt;
-    auto next=target.parts(chunk,kv,hidden,logits,ticket->decode,ticket->layers.first,ticket->layers.end);
-    bool choosing=ticket->ends();
-    ticket->command=gpu.submitCommandPartsAsync([&] {
-        graph=CommandGraph{};
-        if (next(graph)) return graph.command();
-        if (!std::exchange(choosing,false)) return metal::Command{};
-        graph.add("hy4_choose",{logits,draws,choices},layout.vocabularySize/128,
-                  {HY4_CHOICE_BLOCKS/8,ticket->decode ? rows : uint32_t(seq.size()),1});
-        return graph.command();
-    },std::move(completion));
+    ticket->command=send(ticket->blocks,ticket->layers,ticket->decode ? rows : uint32_t(items.size()),std::move(completion));
     // a prompt chunk's first pass starts reading the next
     // chunk's TokenHistory rows, so that chunk's first pass finds them cached
     // and its host preparation stays short (the decoder's longest pause).
-    if (!ticket->decode && plan.pass==0)
+    // A command of several chunks passes more rows through the cache than it holds.
+    if (!ticket->decode && plan.pass==0 && ticket->blocks.size()==1)
         for (auto &item:items) {
             auto &r=requests.at(item.requestId);
             const uint64_t from=r.history.size();
             if (from<r.promptTokens.size())
                 target.prefetchHistory(r.promptTokens,from,
-                    uint32_t(std::min<uint64_t>(r.promptTokens.size()-from,model::ExecutionLimits::prefillTokenBudget)));
+                    uint32_t(std::min<uint64_t>(r.promptTokens.size()-from,kChunk)));
         }
     return ticket;
 }

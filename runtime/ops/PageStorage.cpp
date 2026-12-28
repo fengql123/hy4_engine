@@ -315,4 +315,24 @@ std::vector<std::span<std::byte>> PageStorage::indexSpans(uint32_t page) const {
     return result;
 }
 
+std::vector<const std::byte *> PageStorage::reached(const metal::MetalBuffer &table, size_t count) const {
+    const auto *entries = static_cast<const SplashKvPage *>(table.contents());
+    if (!entries || table.sizeBytes() / sizeof(SplashKvPage) < count)
+        throw std::logic_error("KV page table is not CPU-visible or too small for its entries");
+    std::vector<const std::byte *> result;
+    result.reserve(count);
+    const Extent *extent = nullptr;
+    for (size_t index = 0; index < count; ++index) {
+        const uint64_t address = entries[index] & ~(SPLASH_KV_PAGE_PACKED | SPLASH_KV_PAGE_INDEX_MASK);
+        const auto holds = [&](const Extent &e) { return address - e.address < e.buffer.sizeBytes(); };
+        if (!extent || !holds(*extent)) {
+            const auto found = std::ranges::find_if(extents_, holds);
+            if (found == extents_.end()) throw std::logic_error("KV page table entry reaches no extent");
+            extent = &*found;
+        }
+        result.push_back(static_cast<const std::byte *>(extent->buffer.contents()) + (address - extent->address));
+    }
+    return result;
+}
+
 }  // namespace splash::kv

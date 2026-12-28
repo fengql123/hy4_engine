@@ -348,7 +348,7 @@ void Hy4TokenHistoryTables::Impl::stage(const Hy4TokenHistoryTables::Job &job) {
   }
   std::vector<uint8_t> data(ids.size()*rowBytes);
   std::vector<uint32_t> slots(ids.size());
-  t.cache->stage(ids,data,slots,histories.size()>8?model::SparseRowUse::Prefill:model::SparseRowUse::Decode,job.adopt);
+  t.cache->stage(ids,data,slots,histories.size()>8?model::SparseRowUse::Prefill:model::SparseRowUse::Decode);
   for (size_t j=0;j<ids.size();++j)
     std::memcpy(rows+j*HY4_TOKEN_HISTORY_DIM,data.data()+slots[j]*rowBytes,rowBytes);
 }
@@ -401,26 +401,23 @@ void Hy4TokenHistoryTables::rowsAll(std::vector<Job> jobs) const {
   if (failure) std::rethrow_exception(failure);
 }
 
+void Hy4TokenHistoryTables::open(uint32_t layer) const { static_cast<void>(impl_->open(layer)); }
+
 std::shared_ptr<Hy4TokenHistoryTables::Pending> Hy4TokenHistoryTables::rowsAsync(Job job) const {
   auto pending = std::make_shared<Pending>();
-  if (!impl_->fixture.empty()) {
-    try {
-      impl_->stage(job);
-      pending->finish({});
-    } catch (...) {
-      pending->finish(std::current_exception());
-    }
-    return pending;
-  }
-  static_cast<void>(impl_->open(job.layer));
-  impl_->workers.post([impl = impl_.get(), job = std::move(job), pending] {
+  open(job.layer);
+  auto work = [impl = impl_.get(), job = std::move(job), pending] {
+    std::exception_ptr failure;
     try {
       impl->stage(job);
-      pending->finish({});
     } catch (...) {
-      pending->finish(std::current_exception());
+      failure = std::current_exception();
     }
-  });
+    if (job.then) job.then(!failure);
+    pending->finish(std::move(failure));
+  };
+  if (impl_->fixture.empty()) impl_->workers.post(std::move(work));
+  else work();
   return pending;
 }
 

@@ -157,6 +157,8 @@ The table lists the files from that commit. The additional fork file is named be
 | runtime/InterruptedCall.hpp | runtime/InterruptedCall.hpp | unchanged |
 | runtime/StderrLine.hpp | runtime/StderrLine.hpp | unchanged |
 | runtime/Supervision.hpp | runtime/Supervision.hpp | unchanged |
+| runtime/ane/Program.hpp | runtime/ane/Program.hpp | modified |
+| runtime/ane/Program.mm | runtime/ane/Program.mm | modified |
 | runtime/device/DeviceCapabilities.cpp | runtime/metal/DeviceCapabilities.cpp | modified |
 | runtime/device/DeviceCapabilities.hpp | runtime/metal/DeviceCapabilities.hpp | modified |
 | runtime/device/KernelCalibration.hpp | runtime/ops/KernelCalibration.hpp | modified |
@@ -189,7 +191,7 @@ The table lists the files from that commit. The additional fork file is named be
 | runtime/engine/MemoryAudit.hpp | runtime/engine/MemoryAudit.hpp | modified |
 | runtime/engine/MemoryControl.cpp | runtime/engine/MemoryControl.cpp | unchanged |
 | runtime/engine/MemoryControl.hpp | runtime/engine/MemoryControl.hpp | unchanged |
-| runtime/engine/MemoryGovernor.cpp | runtime/engine/MemoryGovernor.cpp | unchanged |
+| runtime/engine/MemoryGovernor.cpp | runtime/engine/MemoryGovernor.cpp | modified |
 | runtime/engine/MemoryGovernor.hpp | runtime/engine/MemoryGovernor.hpp | modified |
 | runtime/engine/MemoryLedger.cpp | runtime/engine/MemoryLedger.cpp | modified |
 | runtime/engine/MemoryLedger.hpp | runtime/engine/MemoryLedger.hpp | modified |
@@ -238,7 +240,7 @@ The table lists the files from that commit. The additional fork file is named be
 | runtime/metal/abi/VerifyTree.h | runtime/metal/abi/VerifyTree.h | modified |
 | runtime/metal/kernels/common/kv_extent.h | runtime/metal/kernels/common/kv_extent.h | unchanged |
 | runtime/metal/kernels/common/kv_paging.h | runtime/metal/kernels/common/kv_paging.h | unchanged |
-| runtime/metal/kernels/common/lane_bindings.h | runtime/metal/kernels/common/lane_bindings.h | modified |
+| runtime/metal/kernels/common/lane_bindings.h | runtime/metal/kernels/common/lane_bindings.h | unchanged |
 | runtime/metal/kernels/host_step.metal | runtime/metal/kernels/host_step.metal | unchanged |
 | runtime/metal/kernels/shared/kv_stage.metal | runtime/metal/kernels/shared/kv_stage.metal | unchanged |
 | runtime/metal/kernels/shared/residency.metal | runtime/metal/kernels/shared/residency.metal | unchanged |
@@ -262,8 +264,8 @@ The table lists the files from that commit. The additional fork file is named be
 | runtime/model/SlotFile.hpp | runtime/model/SlotFile.hpp | unchanged |
 | runtime/model/SlotRecycler.cpp | runtime/model/SlotRecycler.cpp | modified |
 | runtime/model/SlotRecycler.hpp | runtime/model/SlotRecycler.hpp | modified |
-| runtime/model/SparseRowStore.cpp | runtime/model/SparseRowStore.cpp | modified |
-| runtime/model/SparseRowStore.hpp | runtime/model/SparseRowStore.hpp | modified |
+| runtime/model/SparseRowStore.cpp | runtime/model/SparseRowStore.cpp | modified; stage and prefetch from commit `9b9c018` |
+| runtime/model/SparseRowStore.hpp | runtime/model/SparseRowStore.hpp | modified; stage and prefetch from commit `9b9c018` |
 | runtime/model/SpilledKvReads.cpp | runtime/model/SpilledKvReads.cpp | unchanged |
 | runtime/model/SpilledKvReads.hpp | runtime/model/SpilledKvReads.hpp | unchanged |
 | runtime/model/SsdReaders.cpp | runtime/model/SsdReaders.cpp | modified |
@@ -280,7 +282,7 @@ The table lists the files from that commit. The additional fork file is named be
 | runtime/ops/KvSlotFormat.hpp | runtime/ops/KvSlotFormat.hpp | unchanged |
 | runtime/ops/LaneRows.hpp | runtime/ops/LaneRows.hpp | modified |
 | runtime/ops/PageStorage.cpp | runtime/ops/PageStorage.cpp | modified |
-| runtime/ops/PageStorage.hpp | runtime/ops/PageStorage.hpp | unchanged |
+| runtime/ops/PageStorage.hpp | runtime/ops/PageStorage.hpp | modified |
 | runtime/ops/PagedAttention.cpp | runtime/ops/PagedAttention.cpp | modified |
 | runtime/ops/PagedAttention.hpp | runtime/ops/PagedAttention.hpp | modified |
 | runtime/ops/PagedKv.hpp | runtime/ops/PagedKv.hpp | modified |
@@ -330,9 +332,11 @@ THIRD_PARTY_NOTICES.
 
 | File in this engine | Adapted part |
 |---|---|
+| runtime/metal/kernels/hy4/codes.h | reading and decoding a tile of weights, code constants |
 | runtime/metal/kernels/hy4/prefill_range.metal | the range attention kernel (`hy4_attn.zig`) |
 | runtime/metal/kernels/hy4/reference.metal | norm, hyper-connection and row products (`hy4_norm.zig`, `hy4_hc.zig`, `hc_kernels.zig`, `hy4_row.zig`) |
 | runtime/metal/kernels/hy4/short_attention.metal | the short causal attention path |
+| runtime/metal/kernels/hy4/streams.metal | the hyper-connections of a prompt pass (`hy4_hc.zig`, `hc_kernels.zig`) |
 | runtime/metal/kernels/hy4/wide_attention.metal | the wide prefill tiles (`hy4_absorb.zig`) |
 | runtime/metal/kernels/hy4/hy4_core.metal | writing the latent and range keys |
 | runtime/metal/kernels/hy4/hy4.metal | the order of trellis positions in a tile |
@@ -344,3 +348,18 @@ THIRD_PARTY_NOTICES.
 | runtime/hy4/Target.cpp | short attention product order |
 | runtime/hy4/Target.hpp | short attention reduction layout |
 | runtime/hy4/Weights.cpp | masked router bias |
+
+# Files after an idea of Magnitude
+
+Magnitude (https://github.com/magnitudedev/magnitude, seen at commit `35bf5b1f`) is licensed under the Apache License 2.0 (see LICENSE
+and THIRD_PARTY_NOTICES). Its token packing puts the whole-number inputs of two tokens in one FP32 operand, so that a multiply-add
+does two products. These files use the idea. Their code was written for this engine and contains none of Magnitude's.
+
+| File in this engine | Packed |
+|---|---|
+| runtime/metal/kernels/hy4/pack.h | the operands, their sums and the parts of the sums |
+| runtime/metal/kernels/hy4/picked.metal | two heads of a query, then two heads' probabilities |
+| runtime/metal/kernels/hy4/window.h | two rows of the queries that a prompt's attention takes |
+| runtime/metal/kernels/hy4/window.metal | two rows' probabilities |
+| runtime/metal/kernels/w/hy4cd_experts.metal | two rows of an expert's inputs |
+| runtime/metal/kernels/w/hy4cd_trunk.metal | two rows of a prompt pass's inputs |

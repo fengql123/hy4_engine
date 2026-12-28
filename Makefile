@@ -6,7 +6,7 @@ PYTHON ?= python3
 SOURCES := $(wildcard runtime/*/*.cpp runtime/*/*.mm)
 OBJECTS := $(addprefix build/,$(addsuffix .o,$(basename $(SOURCES))))
 LIB := build/libhy4.a
-GATES := $(addprefix build/,$(addsuffix -test,words verify history pass load manifest remote basis index_keys host_steps))
+GATES := $(addprefix build/,$(addsuffix -test,words verify history pass load manifest remote basis index_keys host_steps route))
 
 .PHONY: all gates
 all: build/hy4
@@ -27,6 +27,7 @@ build/MetalSources.inc: dev/tools/sources.py $(shell find runtime/metal -name '*
 	@mkdir -p build
 	$(PYTHON) $< > $@.tmp && mv $@.tmp $@
 build/runtime/metal/MetalBackend.o: build/MetalSources.inc
+build/runtime/cpu/ExpertPart.o build/runtime/cpu/IndexPart.o build/runtime/cpu/PickPart.o build/runtime/cpu/SumProducts.o: CXXFLAGS += -mcpu=apple-m4
 build/runtime/metal/MetalBackend.o: CXXFLAGS += -Ibuild
 build/profile-backend.o: runtime/metal/MetalBackend.mm build/MetalSources.inc
 	$(CXX) $(CXXFLAGS) -MMD -MP -Ibuild -DSPLASH_BACKEND_INSTRUMENTATION -fobjc-arc -c $< -o $@

@@ -2368,7 +2368,7 @@ void Cache::releaseTails(uint32_t pages) {
   }
 }
 
-uint32_t Cache::trimWindows(bool allocate, uint32_t taking) {
+uint32_t Cache::trimWindows(bool allocate, uint32_t taking, size_t most) {
   if (!window_ || !window_->trim)
     return 0;
   // Memory refused, the tails behind the lanes leave for the Full pages a
@@ -2381,8 +2381,7 @@ uint32_t Cache::trimWindows(bool allocate, uint32_t taking) {
   if (taking)
     yield();
   // Without `allocate`, no more than the free Slim pages take.
-  std::vector<uint32_t> pages =
-      trimmablePages(allocate ? std::numeric_limits<size_t>::max() : pool_.freePageCount(kv::PageForm::Slim));
+  std::vector<uint32_t> pages = trimmablePages(allocate ? most : pool_.freePageCount(kv::PageForm::Slim));
   // So do the pages requests keep beside their blocks, once each: a
   // writer's own, or one a block left for a writer's, which every request
   // that held it keeps (passedKeptPages). One no longer Full leaves the
@@ -2392,6 +2391,8 @@ uint32_t Cache::trimWindows(bool allocate, uint32_t taking) {
                   [&](uint32_t index) { return pool_.form(active.pages[index]) != kv::PageForm::Full; });
   const std::vector<uint32_t> kept = passedKeptPages();
   pages.insert(pages.end(), kept.begin(), kept.end());
+  if (pages.size() > most)
+    pages.resize(most);
   // Free Slim pages first, the runway's among them; with `allocate` the
   // rest asks for extents of the form, an extent's pages at a time, and a
   // refusal leaves the rest Full: a claim the host exempts for one

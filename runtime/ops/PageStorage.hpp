@@ -1,4 +1,4 @@
-// Derived from Splash (Apache-2.0): runtime/ops/PageStorage.hpp at upstream commit d40c250f. Unchanged.
+// Derived from Splash (Apache-2.0): runtime/ops/PageStorage.hpp at upstream commit d40c250f. Modified for the Hy4 engine.
 #pragma once
 
 #include "metal/MetalBackend.hpp"
@@ -150,6 +150,9 @@ public:
   // without an index.
   [[nodiscard]] std::array<std::span<std::byte>, 4> layerSpans(uint32_t page, uint32_t layer) const;
   [[nodiscard]] std::vector<std::span<std::byte>> indexSpans(uint32_t page) const;
+  // Where the host finds what the first `count` entries of a table reach (writeEntries, writeIndexEntries): each page's extent, or its index plane.
+  // std::logic_error for an entry that reaches none.
+  [[nodiscard]] std::vector<const std::byte *> reached(const metal::MetalBuffer &table, size_t count) const;
 
 private:
   struct Extent final {

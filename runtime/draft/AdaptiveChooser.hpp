@@ -430,7 +430,7 @@ inline std::vector<Cand> ranked(std::span<const Lane> lanes,std::span<const uint
 class Chooser {
 public:
     explicit Chooser(bool explore=true):explore_(explore) {}
-    // Benchmarks only: every request drafts this many rows a pass and verifies them all, so that a run repeats (0: choose).
+    // Measurements only (HY4_DRAFT_TOKENS): every request drafts this many rows a pass and verifies them all, so that a run repeats (0: choose).
     uint32_t fixedRows=0;
     // Stage A: rows each request asks the drafter for (and expects to verify).
     Plan stageA(std::span<const Ask> asks) {

@@ -61,6 +61,17 @@ SOFTWARE.
 
 --------------------------------------------------------------------------------
 
+Magnitude (https://github.com/magnitudedev/magnitude)
+
+The idea of token packing in the Metal kernels named in ATTRIBUTION.md. No code
+of Magnitude is included.
+
+Copyright 2026 Magnitude AI Inc.
+
+Licensed under the Apache License, Version 2.0. The full text is in LICENSE.
+
+--------------------------------------------------------------------------------
+
 Splash (https://github.com/incoai/splash)
 
 The files listed in ATTRIBUTION.md derive from Splash under the Apache

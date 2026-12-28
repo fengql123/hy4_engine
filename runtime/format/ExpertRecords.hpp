@@ -11,7 +11,9 @@
 
 namespace splash::format {
 using Source = std::shared_ptr<model::WeightSource>;
-using Case = std::array<uint32_t, 8>;
+// A class of weights: pair, n, window, multiplier, rotation, masks and factor (as a float's bits), what the kernels take (definitions()); and the exponent k
+// by which its values before the factor times 2^k are whole numbers of 8 bits.
+using Case = std::array<uint32_t, 9>;
 using Pair = std::array<uint32_t, 2>;
 using ExpertDescriptor = std::array<uint32_t, 8>;
 

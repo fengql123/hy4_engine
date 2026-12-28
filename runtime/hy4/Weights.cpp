@@ -71,7 +71,11 @@ Weights::Weights(MetalBackend &gpu,const format::Manifest &m,Products &,uint32_t
         return result;
     };
     auto hyper=[&](const std::string &base) {
-        return Hy4HyperWeights{fp(base+"fn"),fp(base+"base"),fp(base+"scale")};
+        const auto fn=fp(base+"fn");
+        const uint64_t n=fn.sizeBytes()/4;
+        const auto halves=gpu.allocateBuffer(2*n,BufferStorage::Shared,base+"halves");
+        std::copy_n(static_cast<const float *>(fn.contents()),n,static_cast<_Float16 *>(halves.contents()));
+        return Hy4HyperWeights{fn,halves,fp(base+"base"),fp(base+"scale")};
     };
     auto attention=[&](Hy4AttentionWeights &a,const std::string &att,uint32_t i) {
         a.queryA=proj(att+"q_a_proj"); a.queryB=proj(att+"q_b_proj");

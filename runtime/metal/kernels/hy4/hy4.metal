@@ -59,17 +59,6 @@ inline float embedded(device const uint *tiles,device const half *su,device cons
     return x*(1.0f/128)*float(su[i])*float(sv[token]);
 }
 
-kernel void hy4_embed(device const uint *ids [[buffer(0)]], device const uint *tiles [[buffer(1)]],
-                     device const half *su [[buffer(2)]], device const half *sv [[buffer(3)]],
-                     device Hy4Act *out [[buffer(4)]],constant uint *p [[buffer(5)]],
-                     uint2 group [[threadgroup_position_in_grid]],uint lane [[thread_index_in_threadgroup]]) {
-    threadgroup float shared[128];
-    uint token=ids[group.y];
-    if(token>=p[1]) return;
-    Hy4Act value=Hy4Act(embedded(tiles,su,sv,p,token,group.x,lane,shared));
-    for(uint stream=0;stream<p[5];++stream) out[(group.y*p[5]+stream)*p[0]+group.x*128+lane]=value;
-}
-
 kernel void hy4_scatter(device const float *src,device float *dst,constant uint4 &p,
                       uint2 g [[thread_position_in_grid]]) {
     if (g.x<p.x) dst[g.y*p.y+p.z+g.x]=src[g.y*p.x+g.x];
@@ -155,7 +144,7 @@ kernel void draft_correct(device const float4 *hidden [[buffer(0)]],device float
 }
 
 // Each lane's proposal, the best of its panels' winners, and its embedding for the next step. Every group finds the
-// proposal itself, so none waits for another to publish it. p: the embedding's five numbers (hy4_embed), panels a lane,
+// proposal itself, so none waits for another to publish it. p: the embedding's five numbers (embedded), panels a lane,
 // step, proposals a lane. A threadgroup per (128 columns, lane); one a lane after the last step, which needs no embedding.
 kernel void draft_feedback(device const uint2 *winners [[buffer(0)]],device uint *proposals [[buffer(1)]],
                            device const uint *tiles [[buffer(2)]],device const half *su [[buffer(3)]],

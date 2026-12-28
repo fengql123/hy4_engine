@@ -441,7 +441,8 @@ SERVE_OPTIONS = (
             default=None,
             metavar="TOKENS",
             help="context token limit, e.g. 100K or 1M (K = 1024 tokens, M = "
-            "1000000 tokens), at most 1048576 (default: auto)",
+            "1000000 tokens), at most 1048576 (default: 64K); memory for one "
+            "conversation of this length is set aside from the expert cache",
         ),
         engine=EngineArgument(0, text=_auto_text, required=True),
     ),
@@ -452,7 +453,9 @@ SERVE_OPTIONS = (
             type=parse_expert_memory,
             default=None,
             metavar="SIZE",
-            help="expert cache size, e.g. 16G, auto or off for minimum retention",
+            help="expert cache size, e.g. 16G, which it then keeps; auto: what one "
+            "context leaves, of which 85% stays however short memory gets; off: "
+            "one layer, and no expert kept after its pass (default: auto)",
         ),
         engine=EngineArgument("--expert-memory"),
     ),
@@ -660,8 +663,8 @@ SERVE_OPTIONS = (
             metavar="PENALTY",
             help="LOSSY: at decode widths lower the router score (sigmoid + bias) "
             "of every expert not resident in the expert store by PENALTY, so a "
-            "resident near-tie wins; mixing weights stay unbiased (default: off "
-            "= exact routing; HY4_EXPERT_BIAS sets it too)",
+            "resident near-tie wins; mixing weights stay unbiased (default: 0.2; "
+            "0 = exact routing; HY4_EXPERT_BIAS sets it too)",
         ),
         engine=EngineArgument("--expert-cache-bias"),
     ),

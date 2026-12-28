@@ -1,18 +1,14 @@
 // Packing K/V pages (kv_pack.h): the change of basis every row of a packing layer goes through, and the encoder that
 // writes a Slim page's 4-bit K/V from a Full page's INT8 when the page leaves every window.
 #include "kv_pack.h"
+#include "kv_basis.h"
 #include "metal/abi/VerifyTree.h"
 #include "metal/kernels/common/lane_bindings.h"
 #include "activation.h"
 
 // ---------------------------------------------------------------------------------------------------- basis
 // y = H (s . x) / sqrt(D) on a vector's latent 512 and its rope 64 (or its inverse x = s . H y / sqrt(D)), in place.
-// The signs s are fixed. Scores are unchanged when keys and queries turn together, and outputs turn back.
-constant uint kBasisSigns[18] = {
-    0x9e3779b9u, 0x7f4a7c15u, 0xf39cc060u, 0x5cedc834u, 0x1082276bu, 0xf3a27251u, 0xf86c6a11u, 0xd0c18e95u, 0x2767f0b1u,
-    0x53d27b7fu, 0x0347045bu, 0x5bf1827fu, 0x01886f09u, 0x28403002u, 0xc1d64ba4u, 0x0f335e36u, 0xf06ad7aeu, 0x9717877eu};
-inline float basis_sign(uint d) { return (kBasisSigns[d / 32] >> (d % 32) & 1) ? -1.0f : 1.0f; }
-
+// The signs s are fixed (kv_basis.h). Scores are unchanged when keys and queries turn together, and outputs turn back.
 inline void wht8(thread float *v) {
   for (uint h = 4; h; h >>= 1)
     for (uint i = 0; i < 8; ++i)
@@ -67,6 +63,8 @@ template [[host_name("hy4_kv_basis")]] kernel void hy4_kv_basis_t<Hy4Act, 0>(dev
                                                                          constant Hy4BasisParams &, uint2, uint);
 template [[host_name("hy4_kv_basis_f32")]] kernel void hy4_kv_basis_t<float, 1>(device float *, device float *,
                                                                              constant Hy4BasisParams &, uint2, uint);
+template [[host_name("hy4_kv_basis_half")]] kernel void hy4_kv_basis_t<half, 2>(device half *, device half *,
+                                                                            constant Hy4BasisParams &, uint2, uint);
 
 // ---------------------------------------------------------------------------------------------------- encoder
 // The means of a page's two blocks in one layer (grid: blocks, regions x moves): thread t writes word t of 72, the
@@ -113,19 +111,23 @@ kernel void hy4_kv_pack_mean(device const SplashKvPage *moves [[buffer(0)]], con
 }
 
 // One threadgroup of 64 threads codes one row of one token in one layer of one page (after its means): thread hi owns
-// the 16 states hi << 4 | code, whose predecessors k << 6 | hi (k < 16) it searches. Two Viterbi passes: over the ring
-// turned by half a row, whose best path names the state the row starts and ends in, then the row itself pinned to it.
+// the 16 states hi << 4 | code, whose predecessors k << 6 | hi (k < 16) it searches. The search starts kPackLead values
+// before the row, at the ring's other end, so that it begins the row in a state that suits both ends. A path that ends
+// in the state it began the row with closes the ring; following the paths back finds one but for a few rows in a
+// hundred, which a second search pins to one state.
+constant constexpr uint kPackLead = 24;
 constant constexpr float kPackFar = 1e30f;  // no path (finite: the kernels compile with fast math)
 constant constexpr float kPackRms = 50.7646980f, kPackAmp = 1.25f;  // of the 1,024 values; their gain over the data
 kernel void hy4_kv_pack(device const SplashKvPage *moves [[buffer(0)]], constant Hy4PackParams &p [[buffer(1)]],
                         uint3 g [[threadgroup_position_in_grid]], uint hi [[thread_index_in_threadgroup]]) {
   threadgroup float metric[2][1024];
-  threadgroup uchar back[128 * 64];
+  threadgroup ushort back[32 * 64];  // of four values each: the newest one's choice in the low 4 bits
+  threadgroup uchar choice[3][64];
   threadgroup float target[128];
-  threadgroup uchar code[128];
+  threadgroup ushort code[32];       // four values each
   threadgroup float shared_sum[2];
   threadgroup uint pin;
-  threadgroup atomic_uint best;
+  threadgroup bool closed;
   const uint row = g.x, token = g.y, region = g.z % p.regions, move = g.z / p.regions;
   const bool latent = row < 4;
   const uint T = latent ? 128 : 64, D = latent ? HY4_LATENT : HY4_ROPE_DIMS;
@@ -159,13 +161,10 @@ kernel void hy4_kv_pack(device const SplashKvPage *moves [[buffer(0)]], constant
     const uint4 st = uint4(hi * 16 + q * 4) + uint4(0, 1, 2, 3);
     value[q] = float4(hy4_pack_values(st));
   }
-  for (uint k = 0; k < 16; ++k) metric[0][k * 64 + hi] = 0.0f;
-  if (hi == 0) pin = 0;
   uint from = 0;
-  for (uint pass = 0; pass < 2; ++pass) {
+  const auto search = [&](uint lead) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint u = 0; u < T; ++u) {
-      const uint t = pass ? u : (u + T / 2) % T;
+    for (uint u = 0; u < lead + T; ++u) {
       threadgroup const float *old = metric[from];
       float m = kPackFar;
       uint arg = 0;
@@ -173,50 +172,54 @@ kernel void hy4_kv_pack(device const SplashKvPage *moves [[buffer(0)]], constant
         const float x = old[k * 64 + hi];
         if (x < m) { m = x; arg = k; }
       }
-      back[u * 64 + hi] = uchar(arg);
-      const float y = target[T - 1 - t];
+      if (u >= lead) {
+        // Where the paths of four steps come from, so that a path is followed back four steps at a time.
+        const uint r = u - lead, one = hi / 16 + 4 * arg;  // the `hi` of the state before
+        if (r % 2 == 0) choice[r % 4][hi] = uchar(arg);
+        else {
+          const uint two = arg | uint(choice[r % 4 - 1][one]) << 4;
+          if (r % 4 == 1) choice[1][hi] = uchar(two);
+          else back[r / 4 * 64 + hi] = ushort(two | uint(choice[1][one / 16 + 4 * (two >> 4)]) << 8);
+        }
+      }
+      const float y = target[T - 1 - (u + T - lead) % T];
       threadgroup float4 *fresh = reinterpret_cast<threadgroup float4 *>(metric[1 - from] + hi * 16);
       for (uint q = 0; q < 4; ++q) { const float4 e = y - value[q]; fresh[q] = fma(e, e, float4(m)); }
       from = 1 - from;
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (!pass) {
-      // The best end state of the turned row: its metric as an ordered integer, then the state that has it.
-      float m = kPackFar;
-      uint arg = 0;
-      for (uint q = 0; q < 16; ++q) { const float x = metric[from][hi * 16 + q]; if (x < m) { m = x; arg = hi * 16 + q; } }
-      const float low = simd_min(m);
-      const uint mine = simd_min(m == low ? arg : ~0u);
-      if (hi % 32 == 0) { shared_sum[hi / 32] = low; }
-      if (hi == 0) atomic_store_explicit(&best, ~0u, memory_order_relaxed);
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      const float lowest = min(shared_sum[0], shared_sum[1]);
-      if (hi % 32 == 0 && low == lowest) atomic_fetch_min_explicit(&best, mine, memory_order_relaxed);
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (hi == 0) {
-        uint st = atomic_load_explicit(&best, memory_order_relaxed);
-        // Back to the state of the row's last value, before its first.
-        for (uint u = T - 1; u > T / 2 - 1; --u) st = (st >> 4) + 64 * back[u * 64 + (st >> 4)];
-        pin = st;
+  };
+  // The codes of the path that is in state st after the row's first `steps` values, and the state it began the row in.
+  const auto follow = [&](uint st, uint steps) {
+    for (uint n = steps / 4; n-- > 0;) {
+      const uint choices = back[n * 64 + (st >> 4)];
+      uint codes = 0;
+      for (uint i = 0; i < 4; ++i) {
+        codes |= (st & 15) << (4 * i);
+        st = (st >> 4) + 64 * (choices >> (4 * i) & 15);
       }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      for (uint k = 0; k < 16; ++k) metric[from][k * 64 + hi] = k * 64 + hi == pin ? 0.0f : kPackFar;
+      code[T / 4 - 1 - n] = ushort(codes);
     }
-  }
+    return st;
+  };
+  for (uint k = 0; k < 16; ++k) metric[0][k * 64 + hi] = 0.0f;
+  search(kPackLead);
   if (hi == 0) {
-    uint st = pin;
-    for (uint u = T; u-- > 0;) {
-      code[T - 1 - u] = uchar(st & 15);
-      st = (st >> 4) + 64 * back[u * 64 + (st >> 4)];
-    }
+    uint st = follow(0, T / 2);
+    bool same = false;
+    for (uint i = 0; i < 2 && !same; ++i) { const uint end = st; st = follow(end, T); same = st == end; }
+    pin = st;
+    closed = same;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (!closed) {
+    for (uint k = 0; k < 16; ++k) metric[from][k * 64 + hi] = k * 64 + hi == pin ? 0.0f : kPackFar;
+    search(0);
+    if (hi == 0) follow(pin, T);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   device uint *out = reinterpret_cast<device uint *>(to.codes + token * kPackTokenBytes + row * 64);
-  if (hi < T / 8) {
-    uint w = 0;
-    for (uint n = 0; n < 8; ++n) w |= uint(code[hi * 8 + n]) << (4 * n);
-    out[hi] = w;
-  }
+  if (hi < T / 8) out[hi] = uint(code[2 * hi]) | uint(code[2 * hi + 1]) << 16;
   if (hi == 0 && (row == 0 || row == 4))
     reinterpret_cast<device half *>(to.scales)[2 * token + (latent ? 0 : 1)] = scale;
 }

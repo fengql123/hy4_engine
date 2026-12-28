@@ -1648,7 +1648,10 @@ Engine::Prepared Engine::prepare(const BatchPlan &plan, std::vector<ModelBatchIt
         {.cls = inService ? ClaimClass::InService : ClaimClass::Optional,
          .timing = NeedTiming::Immediate, .packedTrim = cache_.packsWindows()});
     const MemoryGovernor::Scope scope(governor(), claim.id);
-    static_cast<void>(cache_.trimWindows());
+    // A prefill command of several chunks leaves all its pages at once, and packing them takes as long as tokens do:
+    // before a decode command goes one chunk's part.
+    static_cast<void>(cache_.trimWindows(true, 0, prefill ? std::numeric_limits<size_t>::max()
+                                                          : model::ExecutionLimits::prefillTokenBudget / kv::kPageTokens));
     for (Need need = governor().need(claim.id); need.bytes; need = governor().need(claim.id)) {
       if (governor().free(claim.id, need).outcome != FreeOutcome::Met)
         break;

@@ -686,8 +686,9 @@ public:
   // (ensureTokens): a refill refused, the wall, trims them into what the
   // runway holds, and a Full extent left free beyond the lanes' floors
   // (CacheWindowPolicy::floorPages) leaves for the Slim extents of the rest.
-  // Returns the pages moved; none with trim off.
-  uint32_t trimWindows(bool allocate = true, uint32_t taking = 0);
+  // Returns the pages moved; none with trim off. No more than `most` move,
+  // but at that wall.
+  uint32_t trimWindows(bool allocate = true, uint32_t taking = 0, size_t most = std::numeric_limits<size_t>::max());
   bool packsWindows() const { return window_ && window_->trim && window_->packedSlim; }
   // The request's pages of the index form, whose K/V only the SSD cache
   // holds.

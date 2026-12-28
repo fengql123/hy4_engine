@@ -1,6 +1,7 @@
 // Every routed expert is in its slot, with the bytes of its record, when a load says so: replies with right and wrong
 // forecasts, before and during the load, prompts whole and in two halves, passes of a prompt, empty places filled between
-// steps, a store far smaller than the experts.
+// steps, a store far smaller than the experts, which keeps its floor when it gives memory back and has it again after an idle
+// release.
 #include "format/Manifest.hpp"
 #include "store/ExpertStore.hpp"
 #include <atomic>
@@ -16,8 +17,24 @@ int main(int argc,char **argv) {
     const uint32_t steps=argc>2?std::stoul(argv[2]):60,layers=m.descriptor.layers,width=m.descriptor.experts;
     metal::MetalBackend gpu;
     model::SsdReaders readers(16);
-    ExpertStore store(gpu,readers,m,StorePlan::make(m,5ull<<30,gpu.capabilities().maxBufferLengthBytes));
-    while (store.state().growUnitBytes && store.grow(metal::admittedWithin)) {}
+    const uint64_t buffer=gpu.capabilities().maxBufferLengthBytes;
+    ExpertStore store(gpu,readers,m,StorePlan::make(m,buffer,buffer));
+    const auto need=[](bool held,const char *what) {if (!held) throw std::runtime_error(what);};
+    const auto grow=[&] {while (store.state().growUnitBytes && store.grow(metal::admittedWithin)) {}};
+    store.bound(5ull<<30,4ull<<30);
+    grow();
+    {
+        const auto full=store.state();
+        need(full.currentBytes==full.capBytes && full.capBytes<=5ull<<30 && full.floorBytes<=4ull<<30 &&
+             full.capBytes>5000ull<<20 && full.floorBytes>4000ull<<20,"the store's bounds");
+        need(store.release(UINT64_MAX)==full.capBytes-full.floorBytes && store.state().currentBytes==full.floorBytes &&
+             !store.release(1) && !store.state().releaseUnitBytes,"the store went below its floor");
+        store.release();
+        need(store.released() && store.restore(metal::admittedWithin) && store.state().currentBytes==full.floorBytes,
+             "a restore did not bring the floor back");
+        grow();
+        need(store.state().currentBytes==full.capBytes,"the store did not grow back to its cap");
+    }
     std::mt19937 rng(7);
     uint64_t checked=0,early=0,calls=0;
     std::atomic<uint32_t> filled{0};
@@ -27,8 +44,8 @@ int main(int argc,char **argv) {
         const auto &l=m.experts.at(layer);
         const auto &r=l.records[e];
         const uint8_t *at=nullptr;
-        const auto writes=store.writes(); // the slots' buffers, then a table a layer
-        for (const auto &chunk:std::span(writes).first(writes.size()-m.experts.size()))
+        const auto writes=store.writes(); // the slots' buffers, then a table a layer and the marks of the experts away
+        for (const auto &chunk:std::span(writes).first(writes.size()-m.experts.size()-1))
             if (address>=chunk.gpuAddress() && address+r.size<=chunk.gpuAddress()+chunk.sizeBytes())
                 at=static_cast<const uint8_t *>(chunk.contents())+(address-chunk.gpuAddress());
         if (!at) throw std::runtime_error("routed expert without a slot");
@@ -65,7 +82,7 @@ int main(int argc,char **argv) {
         const uint64_t at=static_cast<const uint64_t *>(empty.loadAddresses().contents())[second.back()];
         const auto slots=empty.writes();
         bool same=false;
-        for (const auto &chunk:std::span(slots).first(slots.size()-m.experts.size()))
+        for (const auto &chunk:std::span(slots).first(slots.size()-m.experts.size()-1))
             if (at>=chunk.gpuAddress() && at+r.size<=chunk.gpuAddress()+chunk.sizeBytes()) {
                 m.experts.at(2).source->readFile(r.offset+r.size-want.size(),want);
                 same=!std::memcmp(want.data(),static_cast<const uint8_t *>(chunk.contents())+(at-chunk.gpuAddress())+r.size-want.size(),want.size());
@@ -76,8 +93,11 @@ int main(int argc,char **argv) {
     }
     for (uint32_t step=0;step<steps;++step) {
         if (step%4==0) {
-            store.release(1);
-            while (store.state().growUnitBytes && store.grow(metal::admittedWithin)) {}
+            if (step%8==4) {
+                store.release();
+                static_cast<void>(store.restore(metal::admittedWithin));
+            } else static_cast<void>(store.release(1));
+            grow();
             for (int part=0;part<3;++part) store.fill([&] {++filled;});
         }
         const bool decode=step%3!=2,halves=step%6==5;
@@ -122,7 +142,9 @@ int main(int argc,char **argv) {
         }
     }
     const auto c=store.counters();
-    if (!c.inTime || !c.late || !c.misses || !early || !filled) throw std::runtime_error("a case never happened");
+    // Splash's cache fills nothing while idle.
+    const bool noFill=!filled && cachePolicy()!=CachePolicy::Splash;
+    if (!c.inTime || !c.late || !c.misses || !early || noFill) throw std::runtime_error("a case never happened");
     std::cout<<"PASS "<<steps<<" steps, "<<checked<<" slots checked, "<<early<<" of them during "<<calls<<" loads; read now "
              <<c.misses<<", filled "<<filled<<" times, ahead in time "<<c.inTime<<", late "<<c.late<<", evicted "<<c.evictions<<"\n";
 }

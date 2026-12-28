@@ -38,6 +38,7 @@ kernel void NAME(device const T *x [[buffer(0)]], device U *y [[buffer(1)]], \
 RMS(p1_rms_f32_f32,float,float)
 RMS(p1_rms_bf16_f32,bfloat,float)
 RMS(p1_rms_bf16_bf16,bfloat,bfloat)
+RMS(p1_rms_half_f32,half,float)
 
 // A whole row fits in 24 SIMD groups. Repeat the same padded SIMD
 // reduction in each group, so only the partial sums need a barrier.
@@ -338,7 +339,8 @@ kernel void p1_linear(device const bfloat *w [[buffer(0)]],device const float *x
 
 // Sushi's TokenHistory reduction materializes the product before summing it.
 // One group handles a stream, with four adjacent columns per lane.
-kernel void p1_tokenHistory(device float *h [[buffer(0)]],device const float *keys [[buffer(1)]],
+template <class S>
+kernel void p1_tokenHistory(device S *h [[buffer(0)]],device const float *keys [[buffer(1)]],
                       device const float *query [[buffer(2)]],device const float *v [[buffer(3)]],
                       device const float *scales [[buffer(4)]],device const uint *mask [[buffer(5)]],
                       device const float *gamma [[buffer(6)]],constant float &eps [[buffer(7)]],
@@ -372,6 +374,10 @@ kernel void p1_tokenHistory(device float *h [[buffer(0)]],device const float *ke
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint i=0;i<4;++i) {
         float value=(val[i]*sums[0].y)*gamma[c+i];
-        h[at+i]+=(sums[0].x+scales[g.y*D+c+i])*value;
+        h[at+i]=S(h[at+i]+(sums[0].x+scales[g.y*D+c+i])*value);
     }
 }
+template [[host_name("p1_tokenHistory")]] kernel void p1_tokenHistory<float>(device float *,device const float *,device const float *,
+    device const float *,device const float *,device const uint *,device const float *,constant float &,uint2,uint,uint,uint);
+template [[host_name("p1_tokenHistory_half")]] kernel void p1_tokenHistory<half>(device half *,device const float *,device const float *,
+    device const float *,device const float *,device const uint *,device const float *,constant float &,uint2,uint,uint,uint);

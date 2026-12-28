@@ -86,7 +86,7 @@ Case decode(const Bytes &b, size_t p) {
   require(b.u32(p+16)==g->mult && b.u32(p+20)==g->rotation && b.u32(p+24)==g->mask0 &&
           b.u32(p+28)==g->mask1 && b.u64(p+48)==g->low && b.u64(p+56)==g->high,
           "expert codebook");
-  return {pair,n,18,g->mult,g->rotation,g->mask0,g->mask1,bits(std::ldexp(g->unit,int(g->exponent)))};
+  return {pair,n,18,g->mult,g->rotation,g->mask0,g->mask1,bits(std::ldexp(g->unit,int(g->exponent))),g->exponent};
 }
 
 struct Part {
